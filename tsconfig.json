@@ -1,0 +1,34 @@
+{
+    "exclude": [
+      "node_modules",
+      "dist",
+      "build",
+      "public",
+      "test",
+      "tests",
+      "tmp",
+      "vendor"
+    ],
+    "include": [
+      "src/**/*"
+    ],
+    "compilerOptions": {
+      "outDir": "./dist",
+      "declaration": true,
+      "emitDeclarationOnly": true,
+      "target": "ESNext",
+      "module": "ESNext",
+      "moduleResolution": "Bundler",
+      "customConditions": ["module"],
+      "allowArbitraryExtensions": true,
+      "allowJs": true,
+      "checkJs": true,
+      "verbatimModuleSyntax": true,
+      "esModuleInterop": true,
+      "forceConsistentCasingInFileNames": true,
+      "strict": true,
+      "sourceMap": true,
+      "skipLibCheck": true,
+      "experimentalDecorators": true
+    }
+  }
