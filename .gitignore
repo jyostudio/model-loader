@@ -1,4 +1,12 @@
 node_modules
 test-assets
 test
+!test/
+test/*
+!test/README.md
+!test/FBX_COMPATIBILITY.md
+!test/index.html
+!test/fbx-compatibility.mjs
+!test/fbx-regression.mjs
+test/.DS_Store
 .DS_Store

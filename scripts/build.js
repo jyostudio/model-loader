@@ -22,6 +22,12 @@ const entryPoints = fs.readdirSync(srcDir)
 
 async function build() {
     try {
+        for (const file of fs.readdirSync(distDir)) {
+            if (file.endsWith('.js') || file.endsWith('.js.map')) {
+                fs.rmSync(path.join(distDir, file), { force: true });
+            }
+        }
+
         await esbuild.build({
             entryPoints: entryPoints,
             outdir: distDir,

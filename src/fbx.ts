@@ -2,7 +2,7 @@ import { Matrix, Vector3, Vector4, Quaternion } from "@jyostudio/geometry";
 import overload from "@jyostudio/overload";
 import { Encoding } from "@jyostudio/text";
 import * as fflate from "fflate";
-import { GeometryType, type Face, type Material, type Mesh, type Model, type SkinInfo, type JointInfo, type Keyframe, type AnimationClip, type SkinningData, type TextureMap } from "./common";
+import { GeometryType, type Face, type Material, type Mesh, type Model, type SkinInfo, type JointInfo, type Keyframe, type AnimationClip, type SkinningData, type TextureMap, toTypedArrays, flattenSkinInfluences } from "./common";
 
 const CONSTRUCTOR_SYMBOL = Symbol("constructor");
 
@@ -11,6 +11,245 @@ interface FBXNode {
     properties: (number | string | bigint | number[] | Float32Array | Float64Array | Int32Array | BigInt64Array | Uint8Array)[];
     children: FBXNode[];
 }
+
+interface FBXVector3 {
+    x: number;
+    y: number;
+    z: number;
+}
+
+interface FBXTransformProperties {
+    translation: FBXVector3;
+    rotation: FBXVector3;
+    scaling: FBXVector3;
+    rotationOrder: number;
+    preRotation: FBXVector3;
+    postRotation: FBXVector3;
+    rotationOffset: FBXVector3;
+    rotationPivot: FBXVector3;
+    scalingOffset: FBXVector3;
+    scalingPivot: FBXVector3;
+    inheritType: number;
+}
+
+const fbxIdentityVector = (): FBXVector3 => ({ x: 0, y: 0, z: 0 });
+const fbxUnitVector = (): FBXVector3 => ({ x: 1, y: 1, z: 1 });
+
+const fbxMultiply = (...matrices: Matrix[]): Matrix => {
+    let result = Matrix.identity;
+    for (const matrix of matrices) {
+        result = Matrix.multiply(result, matrix);
+    }
+    return result;
+};
+
+const fbxRotation = (rotation: FBXVector3, order: number): Matrix => {
+    const rx = Matrix.createRotationX(rotation.x * Math.PI / 180);
+    const ry = Matrix.createRotationY(rotation.y * Math.PI / 180);
+    const rz = Matrix.createRotationZ(rotation.z * Math.PI / 180);
+
+    // FBX stores extrinsic Euler orders. Matrix is a row-vector matrix, so
+    // the order below is the direct row-vector equivalent of FBX XYZ..ZYX.
+    switch (order) {
+        case 1: return fbxMultiply(rx, rz, ry); // XZY
+        case 2: return fbxMultiply(ry, rz, rx); // YZX
+        case 3: return fbxMultiply(ry, rx, rz); // YXZ
+        case 4: return fbxMultiply(rz, rx, ry); // ZXY
+        case 5: return fbxMultiply(rz, ry, rx); // ZYX
+        case 6:
+            // Spherical XYZ is not representable by a static Euler matrix.
+            // FBX exporters rarely use it for model nodes; XYZ is the safest
+            // deterministic fallback for static and animated data.
+            return fbxMultiply(rx, ry, rz);
+        case 0:
+        default: return fbxMultiply(rx, ry, rz); // XYZ
+    }
+};
+
+const fbxDefaultRotation = (rotation: FBXVector3): Matrix => fbxRotation(rotation, 0);
+
+/**
+ * Build the FBX local transform using the row-vector convention used by
+ * @jyostudio/geometry. This is the transpose/reversed order of Autodesk's
+ * column-vector formula and includes all pivot/offset and pre/post terms.
+ */
+const fbxComposeLocalTransform = (properties: FBXTransformProperties): Matrix => {
+    const translation = Matrix.createTranslation(new Vector3(
+        properties.translation.x,
+        properties.translation.y,
+        properties.translation.z
+    ));
+    const rotationOffset = Matrix.createTranslation(new Vector3(
+        properties.rotationOffset.x,
+        properties.rotationOffset.y,
+        properties.rotationOffset.z
+    ));
+    const rotationPivot = Matrix.createTranslation(new Vector3(
+        properties.rotationPivot.x,
+        properties.rotationPivot.y,
+        properties.rotationPivot.z
+    ));
+    const rotationPivotInverse = Matrix.createTranslation(new Vector3(
+        -properties.rotationPivot.x,
+        -properties.rotationPivot.y,
+        -properties.rotationPivot.z
+    ));
+    const scalingOffset = Matrix.createTranslation(new Vector3(
+        properties.scalingOffset.x,
+        properties.scalingOffset.y,
+        properties.scalingOffset.z
+    ));
+    const scalingPivot = Matrix.createTranslation(new Vector3(
+        properties.scalingPivot.x,
+        properties.scalingPivot.y,
+        properties.scalingPivot.z
+    ));
+    const scalingPivotInverse = Matrix.createTranslation(new Vector3(
+        -properties.scalingPivot.x,
+        -properties.scalingPivot.y,
+        -properties.scalingPivot.z
+    ));
+    const scale = Matrix.createScale(
+        properties.scaling.x,
+        properties.scaling.y,
+        properties.scaling.z
+    );
+    const preRotation = fbxDefaultRotation(properties.preRotation);
+    const rotation = fbxRotation(properties.rotation, properties.rotationOrder);
+    const postRotationInverse = Matrix.invert(fbxDefaultRotation(properties.postRotation));
+
+    return fbxMultiply(
+        scalingPivotInverse,
+        scale,
+        scalingPivot,
+        scalingOffset,
+        rotationPivotInverse,
+        postRotationInverse,
+        rotation,
+        preRotation,
+        rotationPivot,
+        rotationOffset,
+        translation
+    );
+};
+
+const fbxComposeLocalRotation = (properties: FBXTransformProperties): Matrix => fbxMultiply(
+    Matrix.invert(fbxDefaultRotation(properties.postRotation)),
+    fbxRotation(properties.rotation, properties.rotationOrder),
+    fbxDefaultRotation(properties.preRotation)
+);
+
+const fbxExtractScale = (matrix: Matrix): FBXVector3 => ({
+    x: Math.hypot(matrix.m11, matrix.m12, matrix.m13),
+    y: Math.hypot(matrix.m21, matrix.m22, matrix.m23),
+    z: Math.hypot(matrix.m31, matrix.m32, matrix.m33)
+});
+
+const fbxExtractRotation = (matrix: Matrix): Matrix => {
+    const scale = fbxExtractScale(matrix);
+    return new Matrix(
+        scale.x > 1e-12 ? matrix.m11 / scale.x : 1,
+        scale.x > 1e-12 ? matrix.m12 / scale.x : 0,
+        scale.x > 1e-12 ? matrix.m13 / scale.x : 0,
+        0,
+        scale.y > 1e-12 ? matrix.m21 / scale.y : 0,
+        scale.y > 1e-12 ? matrix.m22 / scale.y : 1,
+        scale.y > 1e-12 ? matrix.m23 / scale.y : 0,
+        0,
+        scale.z > 1e-12 ? matrix.m31 / scale.z : 0,
+        scale.z > 1e-12 ? matrix.m32 / scale.z : 0,
+        scale.z > 1e-12 ? matrix.m33 / scale.z : 1,
+        0,
+        0, 0, 0, 1
+    );
+};
+
+const fbxWithoutTranslation = (matrix: Matrix): Matrix => new Matrix(
+    matrix.m11, matrix.m12, matrix.m13, matrix.m14,
+    matrix.m21, matrix.m22, matrix.m23, matrix.m24,
+    matrix.m31, matrix.m32, matrix.m33, matrix.m34,
+    0, 0, 0, 1
+);
+
+/**
+ * 归一化向量。与 Vector3.normalize 使用相同算法，但避免在逐顶点热循环中
+ * 创建临时 Vector3 并经过 overload/私有字段访问，减少大量对象分配。
+ */
+const normalizeVector3 = (x: number, y: number, z: number): Vector3 => {
+    const invLength = 1 / Math.sqrt(x * x + y * y + z * z);
+    return new Vector3(x * invLength, y * invLength, z * invLength);
+};
+
+/**
+ * Evaluate a node global transform with FBX's three inheritance modes.
+ * The result and all inputs use row-vector matrices.
+ */
+const fbxComposeGlobalTransform = (
+    localTransform: Matrix,
+    localRotation: Matrix,
+    localProperties: FBXTransformProperties,
+    parentGlobal: Matrix,
+    parentLocal: Matrix
+): Matrix => {
+    const parentRotation = fbxExtractRotation(parentGlobal);
+    const parentNoTranslation = fbxWithoutTranslation(parentGlobal);
+    const parentGlobalScaleShear = fbxMultiply(parentNoTranslation, Matrix.invert(parentRotation));
+    const parentLocalScaleVector = fbxExtractScale(parentLocal);
+    const parentLocalScale = Matrix.createScale(
+        parentLocalScaleVector.x,
+        parentLocalScaleVector.y,
+        parentLocalScaleVector.z
+    );
+    const parentGlobalScaleShearWithoutLocal = fbxMultiply(
+        Matrix.invert(parentLocalScale),
+        parentGlobalScaleShear
+    );
+    const localScale = Matrix.createScale(
+        localProperties.scaling.x,
+        localProperties.scaling.y,
+        localProperties.scaling.z
+    );
+
+    let globalRotationScale: Matrix;
+    switch (localProperties.inheritType) {
+        case 1: // eInheritRSrs
+            globalRotationScale = fbxMultiply(
+                localScale,
+                localRotation,
+                parentGlobalScaleShear,
+                parentRotation
+            );
+            break;
+        case 2: // eInheritRrs
+            globalRotationScale = fbxMultiply(
+                localScale,
+                parentGlobalScaleShearWithoutLocal,
+                localRotation,
+                parentRotation
+            );
+            break;
+        case 0: // eInheritRrSs
+        default:
+            globalRotationScale = fbxMultiply(
+                localScale,
+                parentGlobalScaleShear,
+                localRotation,
+                parentRotation
+            );
+            break;
+    }
+
+    // Autodesk computes the global translation from the translation component
+    // of the complete local pivot transform, then applies the inherited RS.
+    const localTranslation = new Vector3(
+        localTransform.m41,
+        localTransform.m42,
+        localTransform.m43
+    );
+    const translated = Vector3.transform(localTranslation, parentGlobal);
+    const globalTranslation = Matrix.createTranslation(translated);
+    return fbxMultiply(globalRotationScale, globalTranslation);
+};
 
 export class FBXLoader {
     /**
@@ -44,7 +283,7 @@ export class FBXLoader {
     public parse(content: string | ArrayBuffer): Model {
         if (typeof content === "string") {
             const root = this.#parseASCII(content);
-            return this.#convertFBXToModel(root);
+            return toTypedArrays(this.#convertFBXToModel(root));
         } else if (content instanceof ArrayBuffer) {
             const magic = "Kaydara FBX Binary  \x00";
             const header = new Uint8Array(content, 0, magic.length);
@@ -60,11 +299,11 @@ export class FBXLoader {
 
             if (isBinary) {
                 const root = this.#parseBinary(content);
-                return this.#convertFBXToModel(root);
+                return toTypedArrays(this.#convertFBXToModel(root));
             } else {
                 const text = Encoding.utf8.getString(new Uint8Array(content));
                 const root = this.#parseASCII(text);
-                return this.#convertFBXToModel(root);
+                return toTypedArrays(this.#convertFBXToModel(root));
             }
         } else {
             throw new Error("FBXLoader.parse: content must be a string or ArrayBuffer.");
@@ -395,12 +634,15 @@ export class FBXLoader {
                 offset += 4;
                 if (typeCode === "S") {
                     const raw = new Uint8Array(data.buffer, data.byteOffset + offset, len);
-                    const str = Encoding.utf8.getString(raw);
-                    // 将 :: 分隔符替换，并移除任何空字符终止符
-                    value = str.replace(/\x00\x01/g, "::").replace(/\0/g, "");
+                    let str = Encoding.utf8.getString(raw);
+                    // 仅在字符串实际包含 NUL 时才做替换，避免大文件中每个字符串都执行两次正则
+                    value = str.includes("\x00")
+                        ? str.replace(/\x00\x01/g, "::").replace(/\0/g, "")
+                        : str;
                 } else {
                     const raw = new Uint8Array(data.buffer, data.byteOffset + offset, len);
-                    value = Array.from(raw);
+                    // 原始字节块需要独立持有（如内嵌纹理），因此保留复制
+                    value = raw.slice();
                 }
                 offset += len;
                 break;
@@ -417,35 +659,46 @@ export class FBXLoader {
                 const compressedLen = data.getUint32(offset, true);
                 offset += 4;
 
-                let arrayData: ArrayBuffer | SharedArrayBuffer;
-                if (encoding === 0) {
-                    let elementSize = 0;
-                    if (typeCode === "f" || typeCode === "i") elementSize = 4;
-                    else if (typeCode === "d" || typeCode === "l") elementSize = 8;
-                    else if (typeCode === "b" || typeCode === "c") elementSize = 1;
+                let elementSize = 0;
+                if (typeCode === "f" || typeCode === "i") elementSize = 4;
+                else if (typeCode === "d" || typeCode === "l") elementSize = 8;
+                else if (typeCode === "b" || typeCode === "c") elementSize = 1;
 
+                let arrayBuffer: ArrayBuffer | SharedArrayBuffer;
+                let arrayByteOffset = 0;
+                if (encoding === 0) {
+                    // 未压缩数组：起始偏移对齐时直接建立视图，避免为每个大数组复制一份字节；
+                    // FBX 属性是连续打包的，未对齐时 TypedArray 视图会报错，此时仍需复制。
+                    const byteOffset = data.byteOffset + offset;
                     const byteLen = arrayLen * elementSize;
-                    arrayData = data.buffer.slice(data.byteOffset + offset, data.byteOffset + offset + byteLen);
                     offset += byteLen;
+                    if (byteOffset % elementSize === 0) {
+                        arrayBuffer = data.buffer;
+                        arrayByteOffset = byteOffset;
+                    } else {
+                        arrayBuffer = data.buffer.slice(byteOffset, byteOffset + byteLen);
+                        arrayByteOffset = 0;
+                    }
                 } else if (encoding === 1) {
                     const compressedData = new Uint8Array(data.buffer, data.byteOffset + offset, compressedLen);
                     const decompressed = fflate.unzlibSync(compressedData);
-                    // 确保得到干净的 ArrayBuffer 以便创建 TypedArray 视图
+                    // 解压结果是新分配的内存，可以安全直接作为 ArrayBuffer 使用
                     if (decompressed.byteOffset === 0 && decompressed.byteLength === decompressed.buffer.byteLength) {
-                        arrayData = decompressed.buffer;
+                        arrayBuffer = decompressed.buffer;
                     } else {
-                        arrayData = decompressed.buffer.slice(decompressed.byteOffset, decompressed.byteOffset + decompressed.byteLength);
+                        arrayBuffer = decompressed.buffer.slice(decompressed.byteOffset, decompressed.byteOffset + decompressed.byteLength);
                     }
+                    arrayByteOffset = 0;
                     offset += compressedLen;
                 } else {
                     throw new Error(`Unknown compression encoding: ${encoding}`);
                 }
 
-                if (typeCode === "f") value = new Float32Array(arrayData);
-                else if (typeCode === "d") value = new Float64Array(arrayData);
-                else if (typeCode === "i") value = new Int32Array(arrayData);
-                else if (typeCode === "l") value = Array.from(new BigInt64Array(arrayData)).map(Number);
-                else if (typeCode === "b" || typeCode === "c") value = Array.from(new Uint8Array(arrayData)).map(v => v !== 0 ? 1 : 0);
+                if (typeCode === "f") value = new Float32Array(arrayBuffer, arrayByteOffset, arrayLen);
+                else if (typeCode === "d") value = new Float64Array(arrayBuffer, arrayByteOffset, arrayLen);
+                else if (typeCode === "i") value = new Int32Array(arrayBuffer, arrayByteOffset, arrayLen);
+                else if (typeCode === "l") value = Array.from(new BigInt64Array(arrayBuffer, arrayByteOffset, arrayLen), Number);
+                else if (typeCode === "b" || typeCode === "c") value = Array.from(new Uint8Array(arrayBuffer, arrayByteOffset, arrayLen), v => v !== 0 ? 1 : 0);
 
                 break;
             default:
@@ -616,6 +869,49 @@ export class FBXLoader {
             return parts[parts.length - 1];
         };
 
+        const textureMapCache = new Map<string, TextureMap>();
+
+        const getEmbeddedContent = (videoNode: FBXNode | undefined): Uint8Array | string | undefined => {
+            const contentNode = videoNode?.children.find(n => n.name === "Content");
+            if (!contentNode || contentNode.properties.length === 0) return undefined;
+            const content = contentNode.properties[contentNode.properties.length - 1];
+            if (content instanceof Uint8Array) return content;
+            if (Array.isArray(content)) return new Uint8Array(content);
+            if (typeof content === "string" && content.length > 0) return content;
+            return undefined;
+        };
+
+        const getNodeFilePath = (node: FBXNode | undefined): string => {
+            if (!node) return "";
+            const relativeFilenameNode = node.children.find(n => n.name === "RelativeFilename" || n.name === "RelativeFileName");
+            const filenameNode = node.children.find(n => n.name === "Filename" || n.name === "FileName");
+            if (relativeFilenameNode && relativeFilenameNode.properties.length > 0) {
+                return String(relativeFilenameNode.properties[0]);
+            }
+            if (filenameNode && filenameNode.properties.length > 0) {
+                return String(filenameNode.properties[0]);
+            }
+            return "";
+        };
+
+        const getTextureMap = (textureId: string): TextureMap | null => {
+            const cached = textureMapCache.get(textureId);
+            if (cached) return cached;
+
+            const textureNode = nodeMap.get(textureId);
+            if (!textureNode) return null;
+            const videoId = textureNode.name === "Video" ? textureId : videoConnections.get(textureId);
+            const videoNode = videoId ? nodeMap.get(videoId) : undefined;
+            const filePath = getNodeFilePath(videoNode) || getNodeFilePath(textureNode);
+            if (!filePath) return null;
+
+            const textureMap: TextureMap = { file: getFilename(filePath) };
+            const embeddedContent = getEmbeddedContent(videoNode ?? (textureNode.name === "Video" ? textureNode : undefined));
+            if (embeddedContent !== undefined) textureMap.embeddedContent = embeddedContent;
+            textureMapCache.set(textureId, textureMap);
+            return textureMap;
+        };
+
         // 辅助：规范化名称（去除 Material:: 等前缀/后缀）
         // cleanName 函数：从 FBX 节点名称中提取实际名称
         // nodeType 参数：当前节点的实际类型（如 "Material", "Model" 等），用于正确识别名称
@@ -655,16 +951,17 @@ export class FBXLoader {
         // 在 FBX 7.x 中，节点名称就是实际类型
         const getNodeType = (node: FBXNode | undefined): string => {
             if (!node) return "";
-            // 先检查 node.name
+            if (node.name === "Cluster" || node.name === "Skin") return node.name;
             if (node.name !== "Deformer") return node.name;
-            // 对于 Deformer 节点，检查 properties[1] 是否包含更具体的类型
-            if (node.properties.length > 1) {
-                const typeProp = String(node.properties[1]);
-                // 移除 \x00\x01 分隔符（二进制 FBX 6.x 格式）
-                const cleanType = typeProp.split('\x00')[0];
-                if (cleanType === "Cluster" || cleanType === "Skin") {
-                    return cleanType;
-                }
+
+            const candidates = [node.properties[1], node.properties[2], node.properties[0]]
+                .filter(value => value !== undefined)
+                .map(value => String(value));
+            for (const candidate of candidates) {
+                const normalized = candidate.replace(/\0\x01/g, "::").replace(/\0/g, "");
+                const parts = normalized.split("::");
+                const type = parts.find(part => part === "Cluster" || part === "Skin");
+                if (type) return type;
             }
             return node.name;
         };
@@ -672,7 +969,10 @@ export class FBXLoader {
         // 1. 构建节点映射与父节点映射
         // 使用 String 作为键，避免 BigInt 与 Number 精度不一致导致的主键查找失败
         const nodeMap = new Map<string, FBXNode>();
-        const parentMap = new Map<string, string>();
+        // Only Model -> Model scene hierarchy belongs here. FBX objects may
+        // have several OO parents (Cluster, Skin, Material, SelectionSet...)
+        // and treating those as a single scene parent destroys skeletons.
+        const modelParentMap = new Map<string, string>();
         const materialMap = new Map<string, string[]>(); // 模型ID -> 材质名数组
         const geometryMap = new Map<string, string>(); // 模型ID -> 几何体ID
         const textureConnections = new Map<string, Map<string, string>>(); // 材质ID -> { 属性 -> 纹理ID }
@@ -722,7 +1022,7 @@ export class FBXLoader {
         // 蒙皮相关映射
         const skinClusters = new Map<string, string[]>(); // skinId -> clusterId 列表
         const clusterToJoint = new Map<string, string>(); // clusterId -> 关节（Model）ID
-        const geometrySkins = new Map<string, string[]>(); // geometryId -> skinId 列表
+        const geometrySkins = new Map<string, string[]>(); // geometryId/modelId -> skinId 列表
         const clusterData = new Map<string, { indexes?: ArrayLike<number>, weights?: ArrayLike<number>, transform?: ArrayLike<number>, transformLink?: ArrayLike<number> }>();
 
         // 解析 Connections，用于构建层级并分配材质
@@ -752,7 +1052,9 @@ export class FBXLoader {
                             modelTextureConnections.get(parentId)!.push(childId);
                         }
 
-                        if (childNode && childNode.name === "Material") {
+                        if (childNode && childNode.name === "Model" && parentNode && parentNode.name === "Model") {
+                            modelParentMap.set(childId, parentId);
+                        } else if (childNode && childNode.name === "Material") {
                             let rawName: string;
                             if (typeof childNode.properties[0] === "number" || typeof childNode.properties[0] === "bigint") {
                                 rawName = childNode.properties[1] as string;
@@ -791,8 +1093,9 @@ export class FBXLoader {
                             const hasClusterChildren = childNode.children.some(c => c.name === "Indexes" || c.name === "Weights");
                             if (hasClusterChildren) {
                                 clusterToJoint.set(childId, parentId);
-                            } else {
-                                parentMap.set(childId, parentId);
+                            } else if (childType === "Skin") {
+                                if (!geometrySkins.has(parentId)) geometrySkins.set(parentId, []);
+                                geometrySkins.get(parentId)!.push(childId);
                             }
                         } else if (childNode && childNode.name === "Model" && parentNode && parentNode.name === "Deformer") {
                             // Model -> Deformer
@@ -805,8 +1108,6 @@ export class FBXLoader {
                             if (hasClusterChildren) {
                                 if (!skinClusters.has(parentId)) skinClusters.set(parentId, []);
                                 skinClusters.get(parentId)!.push(childId);
-                            } else {
-                                parentMap.set(childId, parentId);
                             }
                         } else if (childNode && (childType === "Skin" || childNode.name === "Deformer") && parentNode && parentNode.name === "Geometry") {
                             // Skin（Deformer）-> Geometry
@@ -816,8 +1117,6 @@ export class FBXLoader {
                             animLayerToStack.set(childId, parentId);
                         } else if (childNode && childNode.name === "AnimationCurveNode" && parentNode && parentNode.name === "AnimationLayer") {
                             animNodeToLayer.set(childId, parentId);
-                        } else {
-                            parentMap.set(childId, parentId);
                         }
                     } else if (type === "OP") {
                         let property = conn.properties[3];
@@ -905,30 +1204,6 @@ export class FBXLoader {
             vertexInfluences: Map<number, { jointIndex: number, weight: number }[]>
         }>();
 
-        // 兼容性修正：有些 FBX 导出会将 Deformer/Skin 连接到 Model（而不是直接连接到 Geometry）。
-        // 在这种情况下，通过 geometryMap（Model -> Geometry）将这些 Skin/Deformer 映射到对应的 Geometry。
-        for (const [skinId, clusterIds] of skinClusters.entries()) {
-            const parentModelId = parentMap.get(skinId);
-            if (parentModelId && geometryMap.has(parentModelId)) {
-                const geomId = geometryMap.get(parentModelId)!;
-                if (!geometrySkins.has(geomId)) geometrySkins.set(geomId, []);
-                if (!geometrySkins.get(geomId)!.includes(skinId)) geometrySkins.get(geomId)!.push(skinId);
-            }
-        }
-
-        // 额外处理：若某些 Deformer/Skin 直接存在于 parentMap（Deformer -> Model），也一并映射到 Geometry
-        for (const [childId, parentId] of parentMap.entries()) {
-            const childNode = nodeMap.get(childId);
-            if (!childNode) continue;
-            const isSkinLike = childNode.name === "Deformer" || childNode.name === "Skin";
-            if (!isSkinLike) continue;
-            if (parentId && geometryMap.has(parentId)) {
-                const geomId = geometryMap.get(parentId)!;
-                if (!geometrySkins.has(geomId)) geometrySkins.set(geomId, []);
-                if (!geometrySkins.get(geomId)!.includes(childId)) geometrySkins.get(geomId)!.push(childId);
-            }
-        }
-
         // Debug: 输出一些映射计数，帮助诊断为何未找到 skin
         // diagnostic logs removed
 
@@ -980,16 +1255,6 @@ export class FBXLoader {
             }
         }
 
-        // 兼容性：若 Skin/Deformer 被连接到 Model（parentMap 中记录），
-        // 将这些 Skin 也作为 geometrySkins 的条目（以 Model id 为键），以便后续使用 modelId 作为几何键查找蒙皮。
-        for (const skinId of skinClusters.keys()) {
-            const pm = parentMap.get(skinId);
-            if (pm) {
-                if (!geometrySkins.has(pm)) geometrySkins.set(pm, []);
-                if (!geometrySkins.get(pm)!.includes(skinId)) geometrySkins.get(pm)!.push(skinId);
-            }
-        }
-
         for (const [geometryId, skinIds] of geometrySkins.entries()) {
             const joints: { id: string, name: string, transform?: ArrayLike<number>, transformLink?: ArrayLike<number> }[] = [];
             const vertexInfluences = new Map<number, { jointIndex: number, weight: number }[]>();
@@ -1034,6 +1299,9 @@ export class FBXLoader {
             }
         }
 
+        // 蒙皮原始数据已汇总到 geometrySkinRaw，释放连接映射以降低后续峰值内存
+        geometrySkins.clear();
+
 
         // 解析材质所连接的纹理
         for (const [materialId, connections] of textureConnections) {
@@ -1051,55 +1319,11 @@ export class FBXLoader {
             if (!material) continue;
 
             for (const [property, textureId] of connections) {
-                const textureNode = nodeMap.get(textureId);
-                if (!textureNode) continue;
-
-                let filePath = "";
-
-                // 若直接连接的是 Video 节点，则读取其文件名
-                if (textureNode.name && textureNode.name.toLowerCase().includes("video")) {
-                    const videoNode = textureNode;
-                    const filenameNode = videoNode.children.find(n => n.name === "Filename" || n.name === "FileName");
-                    const relativeFilenameNode = videoNode.children.find(n => n.name === "RelativeFilename" || n.name === "RelativeFileName");
-                    if (relativeFilenameNode && relativeFilenameNode.properties.length > 0) {
-                        filePath = relativeFilenameNode.properties[0] as string;
-                    } else if (filenameNode && filenameNode.properties.length > 0) {
-                        filePath = filenameNode.properties[0] as string;
-                    }
-                } else {
-                    // 尝试从 Texture 节点查找连接的 Video
-                    const videoId = videoConnections.get(textureId);
-                    if (videoId) {
-                        const videoNode = nodeMap.get(videoId);
-                        if (videoNode) {
-                            const filenameNode = videoNode.children.find(n => n.name === "Filename" || n.name === "FileName");
-                            const relativeFilenameNode = videoNode.children.find(n => n.name === "RelativeFilename" || n.name === "RelativeFileName");
-                            if (relativeFilenameNode && relativeFilenameNode.properties.length > 0) {
-                                filePath = relativeFilenameNode.properties[0] as string;
-                            } else if (filenameNode && filenameNode.properties.length > 0) {
-                                filePath = filenameNode.properties[0] as string;
-                            }
-                        }
-                    }
-
-                    // 回退：直接检查 Texture 节点以获取文件名
-                    if (!filePath) {
-                        const filenameNode = textureNode.children.find(n => n.name === "FileName" || n.name === "Filename");
-                        const relativeFilenameNode = textureNode.children.find(n => n.name === "RelativeFilename" || n.name === "RelativeFilename");
-                        if (relativeFilenameNode && relativeFilenameNode.properties.length > 0) {
-                            filePath = relativeFilenameNode.properties[0] as string;
-                        } else if (filenameNode && filenameNode.properties.length > 0) {
-                            filePath = filenameNode.properties[0] as string;
-                        }
-                    }
-                }
-
-                if (!filePath) {
+                const textureMap = getTextureMap(textureId);
+                if (!textureMap) {
                     console.warn(`未找到纹理 ID 的纹理路径: ${textureId}`);
                     continue;
                 }
-
-                const textureMap = { file: getFilename(filePath) };
                 
                 // 使用 FBX 格式定义的属性名来确定贴图类型
                 // FBX 标准材质属性名参考：
@@ -1126,19 +1350,18 @@ export class FBXLoader {
                     material.diffuseMap = textureMap;
                 // 法线贴图
                 } else if (propKey === "normalmap" || propKey === "maya|normalcamera" || propKey === "normal" ||
-                           propKey === "tex_normal_map" || propKey === "3dsmax|parameters|norm_map" || propKey === "3dsmax|parameters|bump_map_on") {
+                          propKey === "tex_normal_map" || propKey === "3dsmax|parameters|norm_map" ||
+                          propKey === "3dsmax|parameters|normalcamera" || propKey === "3dsmax|parameters|bump_map_on") {
                     material.normalMap = textureMap;
                 // 凹凸贴图
                 } else if (propKey === "bump" || propKey === "bumpmap" || propKey === "3dsmax|parameters|bump_map") {
                     material.bumpMap = textureMap;
                 // 高光贴图
                 } else if (propKey === "specularcolor" || propKey === "specular" || propKey === "maya|specularcolor" ||
-                           propKey === "tex_specular_map" || propKey === "3dsmax|parameters|specular_map" || propKey === "3dsmax|parameters|refl_color_map") {
+                          propKey === "specularfactor" || propKey === "tex_specular_map" ||
+                          propKey === "3dsmax|parameters|specular_map" || propKey === "3dsmax|parameters|refl_color_map" ||
+                          propKey === "3dsmax|parameters|reflectivity_map") {
                     material.specularMap = textureMap;
-                // 光泽度贴图
-                } else if (propKey === "shininessexponent" || propKey === "shininess" || propKey === "reflectionfactor" || propKey === "maya|glossiness" ||
-                           propKey === "tex_glossiness_map" || propKey === "3dsmax|parameters|glossiness_map" || propKey === "3dsmax|parameters|roughness_map") {
-                    material.specularExponentMap = textureMap;
                 // 自发光贴图
                 } else if (propKey === "emissivecolor" || propKey === "emissive" || propKey === "maya|emissioncolor" || propKey === "emissivefactor" ||
                            propKey === "tex_emissive_map" || propKey === "3dsmax|parameters|emission_map" || propKey === "3dsmax|parameters|emit_color_map") {
@@ -1154,19 +1377,40 @@ export class FBXLoader {
                 } else if (propKey === "transparentcolor" || propKey === "transparency" || propKey === "transparencyfactor" || propKey === "opacity" || propKey === "maya|opacity" ||
                            propKey === "tex_opacity_map" || propKey === "3dsmax|parameters|opacity_map") {
                     material.alphaMap = textureMap;
-                // 反射贴图
-                } else if (propKey === "reflectioncolor" || propKey === "reflection") {
-                    material.reflectionMap = textureMap;
+                // 光泽度贴图（传统 Phong）
+                } else if (propKey === "shininessexponent" || propKey === "shininess" || propKey === "maya|glossiness" ||
+                           propKey === "tex_glossiness_map" || propKey === "3dsmax|parameters|glossiness_map") {
+                    // Blender PBR 导出将 roughness 纹理连接到 ShininessExponent 属性
+                    // 通过文件名检测是否为 PBR roughness 纹理
+                    const fileName = textureMap.file.toLowerCase();
+                    if (fileName.includes("roughness") || fileName.includes("_rough") || fileName.includes("_rgh")) {
+                        material.roughnessMap = textureMap;
+                    } else if (fileName.includes("gloss") || fileName.includes("shininess")) {
+                        material.specularExponentMap = textureMap;
+                    } else {
+                        // 默认行为：作为光泽度贴图（向后兼容）
+                        material.specularExponentMap = textureMap;
+                    }
+                // 反射贴图（传统 Phong）或金属度贴图（PBR）
+                } else if (propKey === "reflectionfactor" || propKey === "reflectioncolor" || propKey === "reflection") {
+                    const fileName = textureMap.file.toLowerCase();
+                    if (fileName.includes("metallic") || fileName.includes("metalness") || fileName.includes("_mtl")) {
+                        material.metallicMap = textureMap;
+                    } else {
+                        material.reflectionMap = textureMap;
+                    }
                 // 置换贴图
                 } else if (propKey === "displacementcolor" || propKey === "displacement" || propKey === "maya|displacementshader" ||
                            propKey === "3dsmax|parameters|displacement_map") {
                     material.displacementMap = textureMap;
                 // 粗糙度贴图
-                } else if (propKey === "roughness" || propKey === "maya|roughness") {
+                } else if (propKey === "roughness" || propKey === "maya|roughness" ||
+                           propKey === "3dsmax|parameters|roughness_map" || propKey === "roughnessfactor") {
                     material.roughnessMap = textureMap;
                 // 金属度贴图
                 } else if (propKey === "metalness" || propKey === "metallic" || propKey === "maya|metalness" ||
                            propKey === "3dsmax|parameters|metalness_map") {
+                    material.metallicMap = textureMap;
                     material.metalnessMap = textureMap;
                 } else {
                     // 未知属性 - 打印日志以便调试和添加支持
@@ -1176,106 +1420,61 @@ export class FBXLoader {
             }
         }
 
-        // 辅助：从 TRS（平移、旋转、缩放）构造矩阵（增加 PreRotation）
-        // 对标 OpenFBX 的 getRotationMatrix 和 evalLocal 实现
-        // OpenFBX EULER_XYZ: rz * ry * rx (列向量)
-        // 行向量等价: rx * ry * rz
-        const composeMatrix = (t: { x: number, y: number, z: number }, r: { x: number, y: number, z: number }, s: { x: number, y: number, z: number }, preR?: { x: number, y: number, z: number }): Matrix => {
-            const rx = Matrix.createRotationX(r.x * Math.PI / 180);
-            const ry = Matrix.createRotationY(r.y * Math.PI / 180);
-            const rz = Matrix.createRotationZ(r.z * Math.PI / 180);
+        const transformPropertiesCache = new Map<string, FBXTransformProperties>();
+        const localTransformCache = new Map<string, Matrix>();
+        const sourceGlobalTransformCache = new Map<string, Matrix>();
 
-            // 行向量顺序：v * S * R_pre * R * T
-            // 旋转顺序：v * Rx * Ry * Rz（依次应用 X、Y、Z）
-            let m = Matrix.multiply(rx, ry);
-            m = Matrix.multiply(m, rz);
-
-            if (preR) {
-                const prx = Matrix.createRotationX(preR.x * Math.PI / 180);
-                const pry = Matrix.createRotationY(preR.y * Math.PI / 180);
-                const prz = Matrix.createRotationZ(preR.z * Math.PI / 180);
-                let pm = Matrix.multiply(prx, pry);
-                pm = Matrix.multiply(pm, prz);
-                // Pre * R
-                // 如果乘法是 v * Pre * R，这意味着 R 在 Pre 之后应用（右乘）
-                // 實際上 PreRotation 意味着 "Geometric Pre-rotation", 它发生在 Lcl Rotation 之前.
-                // v_rotated = (v * Pre) * Lcl ? 不，是 v * (Pre * Lcl) = v * Pre * Lcl
-                // 也就是说，v 先被 Pre 旋转，再被 Lcl 旋转。
-                // 如果 Matrix.multiply(A, B) 返回 A*B
-                // v * (Pre * Lcl). 所以我们希望合成矩阵 m_total = Pre * m
-                m = Matrix.multiply(pm, m);
+        const getTransformProperties = (nodeId: string): FBXTransformProperties => {
+            let properties = transformPropertiesCache.get(nodeId);
+            if (!properties) {
+                properties = this.#getNodeTransformProperties(nodeMap.get(nodeId));
+                transformPropertiesCache.set(nodeId, properties);
             }
-
-            const sm = Matrix.createScale(s.x, s.y, s.z);
-            // S * R（缩放 * 旋转）
-            m = Matrix.multiply(sm, m);
-
-            const tm = Matrix.createTranslation(new Vector3(t.x, t.y, t.z));
-            // S * R * T（缩放 * 旋转 * 平移）
-            m = Matrix.multiply(m, tm);
-
-            return m;
+            return properties;
         };
 
-        // 辅助：获取节点的全局变换矩阵
-        const getGlobalTransform = (nodeId: string): Matrix => {
-            const node = nodeMap.get(nodeId);
-            let localMatrix = Matrix.identity;
-
-            if (node) {
-                // 解析本地变换
-                let translation = { x: 0, y: 0, z: 0 };
-                let rotation = { x: 0, y: 0, z: 0 };
-                let scaling = { x: 1, y: 1, z: 1 };
-                let preRotation = { x: 0, y: 0, z: 0 };
-
-                const propertiesNode = node.children.find(n => n.name === "Properties70" || n.name === "Properties60");
-                if (propertiesNode) {
-                    for (const prop of propertiesNode.children) {
-                        // 支持 P（FBX 7.0）和 Property（FBX 6.0）两种格式
-                        const isP = prop.name === "P";
-                        const isProperty = prop.name === "Property";
-
-                        if ((isP || isProperty) && prop.properties.length >= 4) {
-                            const propName = prop.properties[0] as string;
-
-                            // 确定数值起始索引
-                             // P: Name, Type, Label, Flags, V1, V2, V3 -> 从索引 4 开始
-                            // Property: Name, Type, Label, V1, V2, V3 -> 从索引 3 开始
-                            const valIdx = isP ? 4 : 3;
-
-                            if (prop.properties.length >= valIdx + 3) {
-                                const val1 = prop.properties[valIdx] as number;
-                                const val2 = prop.properties[valIdx + 1] as number;
-                                const val3 = prop.properties[valIdx + 2] as number;
-
-                                if (propName === "Lcl Translation") {
-                                    translation = { x: val1, y: val2, z: val3 };
-                                } else if (propName === "Lcl Rotation") {
-                                    rotation = { x: val1, y: val2, z: val3 };
-                                } else if (propName === "Lcl Scaling") {
-                                    scaling = { x: val1, y: val2, z: val3 };
-                                } else if (propName === "PreRotation") {
-                                    preRotation = { x: val1, y: val2, z: val3 };
-                                }
-                            }
-                        }
-                    }
-                }
-                localMatrix = composeMatrix(translation, rotation, scaling, preRotation);
+        const getLocalTransform = (nodeId: string): Matrix => {
+            let local = localTransformCache.get(nodeId);
+            if (!local) {
+                local = fbxComposeLocalTransform(getTransformProperties(nodeId));
+                localTransformCache.set(nodeId, local);
             }
-
-            const parentId = parentMap.get(nodeId);
-            // 检查父节点是否存在且不是根（0）
-            if (parentId && parentId !== "0" && nodeMap.has(parentId)) {
-                const parentMatrix = getGlobalTransform(parentId);
-                // 行向量约定：Global = Local * Parent
-                return Matrix.multiply(localMatrix, parentMatrix);
-            }
-
-            // 到达根节点（或挂在 Root 0 下），应用全局轴向修正
-            return Matrix.multiply(localMatrix, axisCorrectionMatrix);
+            return local;
         };
+
+        const getSourceGlobalTransform = (nodeId: string, visiting = new Set<string>()): Matrix => {
+            const cached = sourceGlobalTransformCache.get(nodeId);
+            if (cached) return cached;
+            if (visiting.has(nodeId)) {
+                throw new Error(`FBX model hierarchy contains a cycle at node ${nodeId}.`);
+            }
+            visiting.add(nodeId);
+
+            const local = getLocalTransform(nodeId);
+            const properties = getTransformProperties(nodeId);
+            const parentId = modelParentMap.get(nodeId);
+            let global = local;
+            if (parentId && parentId !== "0" && nodeMap.get(parentId)?.name === "Model") {
+                const parentGlobal = getSourceGlobalTransform(parentId, visiting);
+                const parentLocal = getLocalTransform(parentId);
+                global = fbxComposeGlobalTransform(
+                    local,
+                    fbxComposeLocalRotation(properties),
+                    properties,
+                    parentGlobal,
+                    parentLocal
+                );
+            }
+
+            visiting.delete(nodeId);
+            sourceGlobalTransformCache.set(nodeId, global);
+            return global;
+        };
+
+        const getGlobalTransform = (nodeId: string): Matrix => Matrix.multiply(
+            getSourceGlobalTransform(nodeId),
+            axisCorrectionMatrix
+        );
 
         // -----------------------------------------------------------------------------------------
         // 构建骨架（Skeleton）与绑定姿势（BindPose）
@@ -1319,7 +1518,7 @@ export class FBXLoader {
             const id = queue.pop();
             if (!id) continue;
             
-            const pid = parentMap.get(id);
+            const pid = modelParentMap.get(id);
             if (pid && pid !== "0") {
                 if (!allBoneIds.has(pid)) {
                    const pNode = nodeMap.get(pid);
@@ -1333,15 +1532,20 @@ export class FBXLoader {
 
         const getDepth = (id: string): number => {
             let d = 0;
-            let p = parentMap.get(id);
-            while (p) { d++; p = parentMap.get(p); }
+            let p = modelParentMap.get(id);
+            const visited = new Set<string>([id]);
+            while (p && !visited.has(p)) {
+                visited.add(p);
+                d++;
+                p = modelParentMap.get(p);
+            }
             return d;
         };
         const sortedBones = Array.from(allBoneIds).sort((a, b) => getDepth(a) - getDepth(b));
         sortedBones.forEach((id, i) => boneIdToIndex.set(id, i));
 
         for (const boneId of sortedBones) {
-            const pId = parentMap.get(boneId);
+            const pId = modelParentMap.get(boneId);
             const parentIndex = (pId && boneIdToIndex.has(pId)) ? boneIdToIndex.get(pId)! : -1;
             skeletonHierarchy.push(parentIndex);
 
@@ -1402,6 +1606,10 @@ export class FBXLoader {
                  bindPose.push(globalBindPose);
             }
         }
+
+        // 绑定姿势计算完成后，蒙皮连接与簇数据不再被使用，提前释放
+        skinClusters.clear();
+        clusterData.clear();
 
         // -----------------------------------------------------------------------------------------
         // 解析动画（Animations）
@@ -1479,6 +1687,24 @@ export class FBXLoader {
                      if(cn && !layerCurveNodes.includes(cn)) layerCurveNodes.push(cn);
                  }
              }
+
+             const curveNodeHasKeyframes = (curveNode: FBXNode | undefined): boolean => {
+                 if (!curveNode) return false;
+                 const curveNodeId = String(curveNode.properties[0]);
+                 for (const [curveId, connection] of animCurveToNode) {
+                     if (String(connection.nodeId) !== curveNodeId) continue;
+                     const curve = nodeMap.get(curveId);
+                     const keyTime = curve?.children.find(n => n.name === "KeyTime");
+                     const keyValue = curve?.children.find(n => n.name === "KeyValueFloat");
+                     const times = keyTime?.properties[keyTime.properties.length - 1];
+                     const values = keyValue?.properties[keyValue.properties.length - 1];
+                     if ((Array.isArray(times) || ArrayBuffer.isView(times)) && times.length > 0 &&
+                         (Array.isArray(values) || ArrayBuffer.isView(values)) && values.length > 0) {
+                         return true;
+                     }
+                 }
+                 return false;
+             };
              
              for(const [boneId, boneIdx] of boneIdToIndex) {
                   const propMap = nodePropToCurveNode.get(boneId);
@@ -1490,21 +1716,21 @@ export class FBXLoader {
                   if (propMap.has("Lcl Translation")) {
                       const cnId = propMap.get("Lcl Translation");
                       const cn = nodeMap.get(cnId!);
-                      if (cn && layerCurveNodes.includes(cn)) {
+                      if (cn && layerCurveNodes.includes(cn) && curveNodeHasKeyframes(cn)) {
                           curves.translation = cn; hasCurves = true;
                       }
                   }
                   if (propMap.has("Lcl Rotation")) {
                       const cnId = propMap.get("Lcl Rotation");
                       const cn = nodeMap.get(cnId!);
-                      if (cn && layerCurveNodes.includes(cn)) {
+                      if (cn && layerCurveNodes.includes(cn) && curveNodeHasKeyframes(cn)) {
                           curves.rotation = cn; hasCurves = true;
                       }
                   }
                   if (propMap.has("Lcl Scaling")) {
                       const cnId = propMap.get("Lcl Scaling");
                       const cn = nodeMap.get(cnId!);
-                      if (cn && layerCurveNodes.includes(cn)) {
+                      if (cn && layerCurveNodes.includes(cn) && curveNodeHasKeyframes(cn)) {
                           curves.scaling = cn; hasCurves = true;
                       }
                   }
@@ -1513,7 +1739,7 @@ export class FBXLoader {
              }
              
              // Gather defaults
-             const boneDefaults = new Map<number, { t: {x:number, y:number, z:number}, r: {x:number, y:number, z:number}, s: {x:number, y:number, z:number}, preRot?: {x:number, y:number, z:number} }>();
+             const boneDefaults = new Map<number, FBXTransformProperties>();
              for(const [boneId, boneIdx] of boneIdToIndex) {
                   // boneId might be "Model::Name" or "Name", or numeric ID
                   // Find actual node
@@ -1534,7 +1760,7 @@ export class FBXLoader {
                   
                   if (node) {
                       const tf = this.#getNodeTransformProperties(node);
-                      boneDefaults.set(boneIdx, { t: tf.translation, r: tf.rotation, s: tf.scaling, preRot: tf.preRotation });
+                      boneDefaults.set(boneIdx, tf);
                   }
              }
 
@@ -1649,15 +1875,25 @@ export class FBXLoader {
 
         const takesNode = root.children.find(n => n.name === "Takes");
         if (takesNode) {
+            const externalAnimationFiles = takesNode.children
+                .filter(n => n.name === "Take")
+                .flatMap(take => take.children
+                    .filter(n => n.name === "FileName" && n.properties.length > 0)
+                    .map(n => getFilename(String(n.properties[0]))))
+                .filter(file => file.length > 0);
+            if (externalAnimationFiles.length > 0) {
+                model.externalAnimationFiles = [...new Set(externalAnimationFiles)];
+            }
             this.#parseTakes(takesNode, animationClips, boneIdToIndex, nodeMap, axisCorrectionMatrix, skeletonHierarchy);
         }
 
         if (sortedBones.length > 0) {
-            model.skinningData = {
+            (model as any).skinningData = {
                 bindPose: bindPose.map(m => (m as any).values ? (m as any).values : m),
                 inverseBindPose: inverseBindPose.map(m => (m as any).values ? (m as any).values : m),
                 skeletonHierarchy,
                 boneNames,
+                inheritTypes: sortedBones.map(id => getTransformProperties(id).inheritType),
                 animationClips
             };
         }
@@ -1698,30 +1934,15 @@ export class FBXLoader {
                         try {
                             const meshAny: any = mesh as any;
                             if (meshAny && Array.isArray(meshAny.faces)) {
-                                // 辅助函数：根据纹理索引获取纹理文件路径
-                                const getTextureFilePath = (texIndex: number): string => {
-                                    const texNodeId = textureNodeIdsInOrder[texIndex];
-                                    if (!texNodeId) return "";
+                                const modelTextureIds = modelTextureConnections.get(id) || [];
 
-                                    const textureNode = nodeMap.get(texNodeId);
-                                    let filePath = "";
-
-                                    const videoId = videoConnections.get(texNodeId);
-                                    if (videoId) {
-                                        const videoNode = nodeMap.get(videoId);
-                                        if (videoNode) {
-                                            const filenameNode = videoNode.children.find((n: any) => n.name === "Filename" || n.name === "FileName");
-                                            const relativeFilenameNode = videoNode.children.find((n: any) => n.name === "RelativeFilename" || n.name === "RelativeFileName");
-                                            if (relativeFilenameNode && relativeFilenameNode.properties.length > 0) filePath = relativeFilenameNode.properties[0] as string;
-                                            else if (filenameNode && filenameNode.properties.length > 0) filePath = filenameNode.properties[0] as string;
-                                        }
-                                    } else if (textureNode) {
-                                        const filenameNode = textureNode.children.find((n: any) => n.name === "FileName" || n.name === "Filename");
-                                        const relativeFilenameNode = textureNode.children.find((n: any) => n.name === "RelativeFileName" || n.name === "RelativeFilename");
-                                        if (relativeFilenameNode && relativeFilenameNode.properties.length > 0) filePath = relativeFilenameNode.properties[0] as string;
-                                        else if (filenameNode && filenameNode.properties.length > 0) filePath = filenameNode.properties[0] as string;
-                                    }
-                                    return filePath;
+                                // 辅助函数：根据纹理索引获取纹理（含可能的内嵌内容）
+                                const getLayerTextureMap = (texIndex: number): TextureMap | null => {
+                                    // FBX 6.x stores TextureId relative to the textures connected
+                                    // directly to the current Model. Modern FBX files generally use
+                                    // property connections and fall back to declaration order here.
+                                    const texNodeId = modelTextureIds[texIndex] ?? textureNodeIdsInOrder[texIndex];
+                                    return texNodeId ? getTextureMap(texNodeId) : null;
                                 };
 
                                 for (const f of meshAny.faces) {
@@ -1733,27 +1954,27 @@ export class FBXLoader {
                                     // 漫反射纹理 (LayerElementTexture)
                                     const diffuseTexIndex = (f as any).fbxTextureId;
                                     if (typeof diffuseTexIndex === "number") {
-                                        const filePath = getTextureFilePath(diffuseTexIndex);
-                                        if (filePath && !mat.diffuseMap) {
-                                            mat.diffuseMap = { file: getFilename(filePath) };
+                                        const textureMap = getLayerTextureMap(diffuseTexIndex);
+                                        if (textureMap && !mat.diffuseMap) {
+                                            mat.diffuseMap = textureMap;
                                         }
                                     }
 
                                     // 高光纹理 (LayerElementSpecularTextures)
                                     const specularTexIndex = (f as any).fbxSpecularTextureId;
                                     if (typeof specularTexIndex === "number") {
-                                        const filePath = getTextureFilePath(specularTexIndex);
-                                        if (filePath && !mat.specularMap) {
-                                            mat.specularMap = { file: getFilename(filePath) };
+                                        const textureMap = getLayerTextureMap(specularTexIndex);
+                                        if (textureMap && !mat.specularMap) {
+                                            mat.specularMap = textureMap;
                                         }
                                     }
 
                                     // 法线/凹凸纹理 (LayerElementBumpTextures)
                                     const bumpTexIndex = (f as any).fbxBumpTextureId;
                                     if (typeof bumpTexIndex === "number") {
-                                        const filePath = getTextureFilePath(bumpTexIndex);
-                                        if (filePath && !mat.normalMap && !mat.bumpMap) {
-                                            mat.normalMap = { file: getFilename(filePath) };
+                                        const textureMap = getLayerTextureMap(bumpTexIndex);
+                                        if (textureMap && !mat.normalMap && !mat.bumpMap) {
+                                            mat.normalMap = textureMap;
                                         }
                                     }
                                 }
@@ -1767,7 +1988,7 @@ export class FBXLoader {
                         if (geometrySkinRaw.has(geomKey)) {
                             // 注意：geometrySkinRaw 可能是以 modelId 为键存储（兼容性回退），因此使用 geomKey 获取
                             const raw = geometrySkinRaw.get(geomKey)!;
-                            const vertexCount = mesh.vertices.length;
+                            const vertexCount = mesh.vertices.length / 4;
                             const jointCount = raw.joints.length;
 
                             // Build Local(Skin Joint Index) -> Global(Skeleton Bone Index) mapping
@@ -1797,176 +2018,29 @@ export class FBXLoader {
                                 }
                             }
 
-                            // 辅助：4x4 矩阵乘法和求逆（操作 16 元素数组，假设行主序）
-                            const mat4Multiply = (a: ArrayLike<number>, b: ArrayLike<number>) => {
-                                const out = new Array(16).fill(0);
-                                for (let i = 0; i < 4; i++) {
-                                    for (let j = 0; j < 4; j++) {
-                                        let sum = 0;
-                                        for (let k = 0; k < 4; k++) {
-                                            sum += a[i * 4 + k] * b[k * 4 + j];
-                                        }
-                                        out[i * 4 + j] = sum;
-                                    }
-                                }
-                                return out;
-                            };
-
-                            const mat4Invert = (m: ArrayLike<number>) => {
-                                const inv = new Array(16).fill(0);
-                                inv[0] = m[5] * m[10] * m[15] -
-                                    m[5] * m[11] * m[14] -
-                                    m[9] * m[6] * m[15] +
-                                    m[9] * m[7] * m[14] +
-                                    m[13] * m[6] * m[11] -
-                                    m[13] * m[7] * m[10];
-
-                                inv[4] = -m[4] * m[10] * m[15] +
-                                    m[4] * m[11] * m[14] +
-                                    m[8] * m[6] * m[15] -
-                                    m[8] * m[7] * m[14] -
-                                    m[12] * m[6] * m[11] +
-                                    m[12] * m[7] * m[10];
-
-                                inv[8] = m[4] * m[9] * m[15] -
-                                    m[4] * m[11] * m[13] -
-                                    m[8] * m[5] * m[15] +
-                                    m[8] * m[7] * m[13] +
-                                    m[12] * m[5] * m[11] -
-                                    m[12] * m[7] * m[9];
-
-                                inv[12] = -m[4] * m[9] * m[14] +
-                                    m[4] * m[10] * m[13] +
-                                    m[8] * m[5] * m[14] -
-                                    m[8] * m[6] * m[13] -
-                                    m[12] * m[5] * m[10] +
-                                    m[12] * m[6] * m[9];
-
-                                inv[1] = -m[1] * m[10] * m[15] +
-                                    m[1] * m[11] * m[14] +
-                                    m[9] * m[2] * m[15] -
-                                    m[9] * m[3] * m[14] -
-                                    m[13] * m[2] * m[11] +
-                                    m[13] * m[3] * m[10];
-
-                                inv[5] = m[0] * m[10] * m[15] -
-                                    m[0] * m[11] * m[14] -
-                                    m[8] * m[2] * m[15] +
-                                    m[8] * m[3] * m[14] +
-                                    m[12] * m[2] * m[11] -
-                                    m[12] * m[3] * m[10];
-
-                                inv[9] = -m[0] * m[9] * m[15] +
-                                    m[0] * m[11] * m[13] +
-                                    m[8] * m[1] * m[15] -
-                                    m[8] * m[3] * m[13] -
-                                    m[12] * m[1] * m[11] +
-                                    m[12] * m[3] * m[9];
-
-                                inv[13] = m[0] * m[9] * m[14] -
-                                    m[0] * m[10] * m[13] -
-                                    m[8] * m[1] * m[14] +
-                                    m[8] * m[2] * m[13] +
-                                    m[12] * m[1] * m[10] -
-                                    m[12] * m[2] * m[9];
-
-                                inv[2] = m[1] * m[6] * m[15] -
-                                    m[1] * m[7] * m[14] -
-                                    m[5] * m[2] * m[15] +
-                                    m[5] * m[3] * m[14] +
-                                    m[13] * m[2] * m[7] -
-                                    m[13] * m[3] * m[6];
-
-                                inv[6] = -m[0] * m[6] * m[15] +
-                                    m[0] * m[7] * m[14] +
-                                    m[4] * m[2] * m[15] -
-                                    m[4] * m[3] * m[14] -
-                                    m[12] * m[2] * m[7] +
-                                    m[12] * m[3] * m[6];
-
-                                inv[10] = m[0] * m[5] * m[15] -
-                                    m[0] * m[7] * m[13] -
-                                    m[4] * m[1] * m[15] +
-                                    m[4] * m[3] * m[13] +
-                                    m[12] * m[1] * m[7] -
-                                    m[12] * m[3] * m[5];
-
-                                inv[14] = -m[0] * m[5] * m[14] +
-                                    m[0] * m[6] * m[13] +
-                                    m[4] * m[1] * m[14] -
-                                    m[4] * m[2] * m[13] -
-                                    m[12] * m[1] * m[6] +
-                                    m[12] * m[2] * m[5];
-
-                                inv[3] = -m[1] * m[6] * m[11] +
-                                    m[1] * m[7] * m[10] +
-                                    m[5] * m[2] * m[11] -
-                                    m[5] * m[3] * m[10] -
-                                    m[9] * m[2] * m[7] +
-                                    m[9] * m[3] * m[6];
-
-                                inv[7] = m[0] * m[6] * m[11] -
-                                    m[0] * m[7] * m[10] -
-                                    m[4] * m[2] * m[11] +
-                                    m[4] * m[3] * m[10] +
-                                    m[8] * m[2] * m[7] -
-                                    m[8] * m[3] * m[6];
-
-                                inv[11] = -m[0] * m[5] * m[11] +
-                                    m[0] * m[7] * m[9] +
-                                    m[4] * m[1] * m[11] -
-                                    m[4] * m[3] * m[9] -
-                                    m[8] * m[1] * m[7] +
-                                    m[8] * m[3] * m[5];
-
-                                inv[15] = m[0] * m[5] * m[10] -
-                                    m[0] * m[6] * m[9] -
-                                    m[4] * m[1] * m[10] +
-                                    m[4] * m[2] * m[9] +
-                                    m[8] * m[1] * m[6] -
-                                    m[8] * m[2] * m[5];
-
-                                let det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
-                                if (det === 0) return null;
-                                det = 1.0 / det;
-                                for (let i = 0; i < 16; i++) inv[i] = inv[i] * det;
-                                return inv;
-                            };
-
                             // 准备包含逆绑定矩阵的关节数据
                             const joints: JointInfo[] = [];
                             for (let ji = 0; ji < raw.joints.length; ji++) {
                                 const rj = raw.joints[ji];
-                                let ibmMat: Matrix | undefined = undefined;
-                                if (rj.transformLink && rj.transform && rj.transformLink.length >= 16 && rj.transform.length >= 16) {
-                                    const invLink = mat4Invert(rj.transformLink as ArrayLike<number>);
-                                    if (invLink) {
-                                        // Since we already bake global transform into vertices, 
-                                        // we don't need to apply mesh global transform (rj.transform) here.
-                                        // Just use the Inverse Bone World matrix.
-                                        ibmMat = new Matrix(
-                                            invLink[0], invLink[1], invLink[2], invLink[3],
-                                            invLink[4], invLink[5], invLink[6], invLink[7],
-                                            invLink[8], invLink[9], invLink[10], invLink[11],
-                                            invLink[12], invLink[13], invLink[14], invLink[15]
-                                        );
-                                    }
-                                }
+                                const globalIndex = boneIdToIndex.get(String(rj.id));
+                                const ibmMat = globalIndex !== undefined
+                                    ? inverseBindPose[globalIndex]
+                                    : undefined;
                                 joints.push({ name: rj.name, id: rj.id, inverseBindMatrix: ibmMat });
                             }
 
-                            // 使用 parentMap 和节点层级计算关节的父索引
+                            // 使用 Model 场景层级计算关节的父索引
                             const idToIndex = new Map<string, number>();
                             for (let i = 0; i < joints.length; i++) idToIndex.set(String(joints[i].id!), i);
                             for (let i = 0; i < joints.length; i++) {
                                 const jid = String(joints[i].id);
                                 if (!jid) continue;
-                                let p = parentMap.get(jid);
+                                let p = modelParentMap.get(jid);
                                 let parentIndex: number | undefined = undefined;
                                 // 向上遍历直到找到属于关节集合的父节点或到达根节点
                                 while (p && p !== "0") {
                                     if (idToIndex.has(p)) { parentIndex = idToIndex.get(p); break; }
-                                    p = parentMap.get(p);
+                                    p = modelParentMap.get(p);
                                 }
                                 if (typeof parentIndex === "number") joints[i].parent = parentIndex;
                             }
@@ -1996,11 +2070,14 @@ export class FBXLoader {
                                 jointWeights[vi] = top.map(p => p.w);
                             }
 
-                            (mesh as Mesh).skin = {
+                            // 扁平化蒙皮影响，避免为每个顶点保留两个小数组（大模型可达数百万数组）
+                            const flatSkin = flattenSkinInfluences(jointIndices, jointWeights);
+                            (mesh as any).skin = {
                                 joints: joints,
-                                jointIndices,
-                                jointWeights
-                            } as SkinInfo;
+                                jointOffsets: flatSkin.jointOffsets,
+                                jointIndices: flatSkin.jointIndices,
+                                jointWeights: flatSkin.jointWeights
+                            };
                         }
 
                         model.meshes.push(mesh);
@@ -2143,7 +2220,7 @@ export class FBXLoader {
                         return { x: out.x / out.w, y: out.y / out.w, z: out.z / out.w, w: 1 };
                     };
 
-                    const mesh: Mesh = {
+                    const mesh: any = {
                         type: GeometryType.NurbsCurve,
                         name,
                         vertices: [],
@@ -2454,7 +2531,7 @@ export class FBXLoader {
                     };
 
                     // Create mesh for NURBS surface
-                    const mesh: Mesh = {
+                    const mesh: any = {
                         type: GeometryType.NurbsSurface,
                         name,
                         vertices: [],
@@ -2632,7 +2709,12 @@ export class FBXLoader {
                     const propName = prop.properties[0] as string;
                     const valIdx = isP ? 4 : 3;
 
-                    if (prop.properties.length >= valIdx) {
+                    // Vector3 属性需要至少 valIdx+3 个元素，标量属性需要至少 valIdx+1 个
+                    const isVectorProp = propName === "DiffuseColor" || propName === "3dsMax|Parameters|base_color" ||
+                        propName === "AmbientColor" || propName === "SpecularColor" || propName === "EmissiveColor";
+                    const requiredLen = isVectorProp ? valIdx + 3 : valIdx + 1;
+
+                    if (prop.properties.length >= requiredLen) {
                         if (propName === "DiffuseColor" || propName === "3dsMax|Parameters|base_color") {
                             material.diffuse = new Vector3(
                                 prop.properties[valIdx] as number,
@@ -2657,12 +2739,22 @@ export class FBXLoader {
                                 prop.properties[valIdx + 1] as number,
                                 prop.properties[valIdx + 2] as number
                             );
-                        } else if (propName === "ShininessExponent") {
+                        } else if (propName === "ShininessExponent" || propName === "Shininess") {
                             material.specularExponent = prop.properties[valIdx] as number;
                         } else if (propName === "TransparencyFactor") {
                             material.opacity = 1.0 - (prop.properties[valIdx] as number);
                         } else if (propName === "Opacity") {
                             material.opacity = prop.properties[valIdx] as number;
+                        } else if (propName === "RoughnessFactor" || propName === "Roughness") {
+                            material.roughness = prop.properties[valIdx] as number;
+                        } else if (propName === "MetallicFactor" || propName === "Metallic" || propName === "Metalness") {
+                            material.metallic = prop.properties[valIdx] as number;
+                        } else if (propName === "SheenFactor" || propName === "Sheen") {
+                            material.sheen = prop.properties[valIdx] as number;
+                        } else if (propName === "ClearcoatFactor" || propName === "Clearcoat") {
+                            material.clearcoat = prop.properties[valIdx] as number;
+                        } else if (propName === "ClearcoatRoughnessFactor" || propName === "ClearcoatRoughness") {
+                            material.clearcoatRoughness = prop.properties[valIdx] as number;
                         }
                     }
                 }
@@ -2673,7 +2765,7 @@ export class FBXLoader {
     }
 
     #parseMesh(modelNode: FBXNode, geometryNode: FBXNode | undefined | null, globalMatrix: Matrix, materialNames: string[], name: string): Mesh | null {
-        const mesh: Mesh = {
+        const mesh: any = {
             type: GeometryType.Mesh,
             name: name,
             vertices: [],
@@ -2726,12 +2818,8 @@ export class FBXLoader {
         }
 
         // 组合几何变换矩阵
-        const grx = Matrix.createRotationX(geometricRotation.x * Math.PI / 180);
-        const gry = Matrix.createRotationY(geometricRotation.y * Math.PI / 180);
-        const grz = Matrix.createRotationZ(geometricRotation.z * Math.PI / 180);
-
-        let gm = Matrix.multiply(grx, gry);
-        gm = Matrix.multiply(gm, grz);
+        const modelTransform = this.#getNodeTransformProperties(modelNode);
+        let gm = fbxRotation(geometricRotation, modelTransform.rotationOrder);
 
         const gsm = Matrix.createScale(geometricScaling.x, geometricScaling.y, geometricScaling.z);
         gm = Matrix.multiply(gsm, gm);
@@ -2742,6 +2830,17 @@ export class FBXLoader {
         // 与全局矩阵合并
         // 顶点世界坐标 = Global * Geometric * 本地顶点坐标
         const finalMatrix = Matrix.multiply(gm, globalMatrix);
+        const inverseTransposeFinalMatrix = Matrix.transpose(Matrix.invert(finalMatrix));
+
+        // 只读取一次矩阵分量，供逐顶点/法线/切线循环展开运算，避免每顶点经过
+        // overload 分发与私有字段访问（这两者是大模型解析的主要固定开销）。
+        const f11 = finalMatrix.m11, f12 = finalMatrix.m12, f13 = finalMatrix.m13;
+        const f21 = finalMatrix.m21, f22 = finalMatrix.m22, f23 = finalMatrix.m23;
+        const f31 = finalMatrix.m31, f32 = finalMatrix.m32, f33 = finalMatrix.m33;
+        const f41 = finalMatrix.m41, f42 = finalMatrix.m42, f43 = finalMatrix.m43;
+        const it11 = inverseTransposeFinalMatrix.m11, it12 = inverseTransposeFinalMatrix.m12, it13 = inverseTransposeFinalMatrix.m13;
+        const it21 = inverseTransposeFinalMatrix.m21, it22 = inverseTransposeFinalMatrix.m22, it23 = inverseTransposeFinalMatrix.m23;
+        const it31 = inverseTransposeFinalMatrix.m31, it32 = inverseTransposeFinalMatrix.m32, it33 = inverseTransposeFinalMatrix.m33;
 
         const dataNode = geometryNode || modelNode;
 
@@ -2815,17 +2914,21 @@ export class FBXLoader {
 
         if ((!Array.isArray(rawVertices) && !ArrayBuffer.isView(rawVertices)) || (!Array.isArray(rawIndices) && !ArrayBuffer.isView(rawIndices))) return null;
 
-        // 构建顶点
-        for (let i = 0; i < rawVertices.length; i += 3) {
-            let x = rawVertices[i];
-            let y = rawVertices[i + 1];
-            let z = rawVertices[i + 2];
+        // 构建顶点：直接写入 Float32Array（每顶点 4 个 float：xyzw），
+        // 避免为 122 万级顶点创建 Vector4 对象造成数 GB 堆内存
+        const positionArray = new Float32Array(rawVertices.length / 3 * 4);
+        for (let i = 0, vi = 0; i < rawVertices.length; i += 3, vi += 4) {
+            const x = rawVertices[i];
+            const y = rawVertices[i + 1];
+            const z = rawVertices[i + 2];
 
-            // 应用包含几何变换的全局变换
-            const transformed = Vector3.transform(new Vector3(x, y, z), finalMatrix);
-
-            mesh.vertices.push(new Vector4(transformed.x, transformed.y, transformed.z, 1.0));
+            // 应用包含几何变换的全局变换（行向量约定：v * M）
+            positionArray[vi] = x * f11 + y * f21 + z * f31 + f41;
+            positionArray[vi + 1] = x * f12 + y * f22 + z * f32 + f42;
+            positionArray[vi + 2] = x * f13 + y * f23 + z * f33 + f43;
+            positionArray[vi + 3] = 1.0;
         }
+        mesh.vertices = positionArray;
 
         // 处理法线
         let rawNormals: ArrayLike<number> = [];
@@ -2837,7 +2940,7 @@ export class FBXLoader {
             const normalsNode = layerNormal.children.find(n => n.name === "Normals");
             const mappingNode = layerNormal.children.find(n => n.name === "MappingInformationType");
             const referenceNode = layerNormal.children.find(n => n.name === "ReferenceInformationType");
-            const normalIndexNode = layerNormal.children.find(n => n.name === "NormalIndex");
+            const normalIndexNode = layerNormal.children.find(n => n.name === "NormalIndex" || n.name === "NormalsIndex");
 
             if (normalsNode) {
                 const lastProp = normalsNode.properties[normalsNode.properties.length - 1];
@@ -2932,7 +3035,7 @@ export class FBXLoader {
             const colorsNode = layerColor.children.find(n => n.name === "Colors");
             const mappingNode = layerColor.children.find(n => n.name === "MappingInformationType");
             const referenceNode = layerColor.children.find(n => n.name === "ReferenceInformationType");
-            const colorIndexNode = layerColor.children.find(n => n.name === "ColorIndex");
+            const colorIndexNode = layerColor.children.find(n => n.name === "ColorIndex" || n.name === "ColorsIndex");
 
             if (colorsNode) {
                 const lastProp = colorsNode.properties[colorsNode.properties.length - 1];
@@ -2964,7 +3067,7 @@ export class FBXLoader {
             const tangentsNode = layerTangent.children.find(n => n.name === "Tangents");
             const mappingNode = layerTangent.children.find(n => n.name === "MappingInformationType");
             const referenceNode = layerTangent.children.find(n => n.name === "ReferenceInformationType");
-            const tangentIndexNode = layerTangent.children.find(n => n.name === "TangentIndex");
+            const tangentIndexNode = layerTangent.children.find(n => n.name === "TangentIndex" || n.name === "TangentsIndex");
 
             if (tangentsNode) {
                 const lastProp = tangentsNode.properties[tangentsNode.properties.length - 1];
@@ -3021,6 +3124,14 @@ export class FBXLoader {
             tangentStride = getStride(rawTangents.length, count, 3, tangentReference === "IndexToDirect");
         }
 
+        // 预扫描面索引统计总角点数，用于预分配法线/UV/颜色/切线数组（每角点一条）
+        const totalCorners = rawIndices.length;
+        const normalArray = rawNormals.length > 0 ? new Float32Array(totalCorners * 3) : null;
+        const uvArray = rawUVs.length > 0 ? new Float32Array(totalCorners * 2) : null;
+        const colorArray = rawColors.length > 0 ? new Float32Array(totalCorners * 3) : null;
+        const tangentArray = rawTangents.length > 0 ? new Float32Array(totalCorners * 4) : null;
+        let cornerIndex = 0;
+
         // 构建面
         let currentFaceIndices: number[] = [];
         let polygonIndex = 0;
@@ -3047,7 +3158,7 @@ export class FBXLoader {
 
                 const faceMaterial = materialNames[matIndex];
 
-                const face: Face = {
+                const face: any = {
                     vertexIndices: [...currentFaceIndices],
                     textureIndices: [],
                     normalIndices: [],
@@ -3112,18 +3223,22 @@ export class FBXLoader {
                         // OBJLoader 通常会重用共享法线。
                         // 此处简单地将法线加入 mesh.normals 并记录其索引
 
-                        let nx = rawNormals[normalIndex * 3];
-                        let ny = rawNormals[normalIndex * 3 + 1];
-                        let nz = rawNormals[normalIndex * 3 + 2];
+                        const nx = rawNormals[normalIndex * 3];
+                        const ny = rawNormals[normalIndex * 3 + 1];
+                        const nz = rawNormals[normalIndex * 3 + 2];
 
-                        // 对法线应用全局旋转
-                        // 注意：法线应只做旋转处理，不应平移或缩放（非均匀缩放需使用逆转置矩阵）
-                        // 为简化处理，这里使用 transformNormal（通常仅处理旋转）
-                        // 使用包含几何旋转的 finalMatrix
-                        const transformedNormal = Vector3.transformNormal(new Vector3(nx, ny, nz), finalMatrix);
+                        // 逆转置矩阵只使用 3x3 部分；展开运算并归一化，避免逐法线临时 Vector3
+                        const transformedNormal = normalizeVector3(
+                            nx * it11 + ny * it21 + nz * it31,
+                            nx * it12 + ny * it22 + nz * it32,
+                            nx * it13 + ny * it23 + nz * it33
+                        );
 
-                        mesh.normals.push(new Vector3(transformedNormal.x, transformedNormal.y, transformedNormal.z));
-                        face.normalIndices.push(mesh.normals.length - 1);
+                        const corner = cornerIndex + j;
+                        normalArray![corner * 3] = transformedNormal.x;
+                        normalArray![corner * 3 + 1] = transformedNormal.y;
+                        normalArray![corner * 3 + 2] = transformedNormal.z;
+                        face.normalIndices.push(corner);
                     }
                 }
 
@@ -3153,8 +3268,10 @@ export class FBXLoader {
                         const u = rawUVs[uvIndex * 2];
                         const v = rawUVs[uvIndex * 2 + 1];
 
-                        mesh.textureCoordinates.push(new Vector3(u, v, 0));
-                        face.textureIndices.push(mesh.textureCoordinates.length - 1);
+                        const corner = cornerIndex + j;
+                        uvArray![corner * 2] = u;
+                        uvArray![corner * 2 + 1] = v;
+                        face.textureIndices.push(corner);
                     }
                 }
 
@@ -3186,12 +3303,11 @@ export class FBXLoader {
                         const b = rawColors[colorIndex * colorStride + 2];
                         // 例如：alpha = (colorStride === 4) ? rawColors[colorIndex * colorStride + 3] : 1.0;
 
-                        if (mesh.colors) {
-                            mesh.colors.push(new Vector3(r, g, b));
-                            if (face.colorIndices) {
-                                face.colorIndices.push(mesh.colors.length - 1);
-                            }
-                        }
+                        const corner = cornerIndex + j;
+                        colorArray![corner * 3] = r;
+                        colorArray![corner * 3 + 1] = g;
+                        colorArray![corner * 3 + 2] = b;
+                        face.colorIndices!.push(corner);
                     }
                 }
 
@@ -3218,25 +3334,39 @@ export class FBXLoader {
                             }
                         }
 
-                        let tx = rawTangents[tangentIndex * tangentStride];
-                        let ty = rawTangents[tangentIndex * tangentStride + 1];
-                        let tz = rawTangents[tangentIndex * tangentStride + 2];
-                        let tw = (tangentStride === 4) ? rawTangents[tangentIndex * tangentStride + 3] : 1.0;
+                        const tx = rawTangents[tangentIndex * tangentStride];
+                        const ty = rawTangents[tangentIndex * tangentStride + 1];
+                        const tz = rawTangents[tangentIndex * tangentStride + 2];
+                        const tw = (tangentStride === 4) ? rawTangents[tangentIndex * tangentStride + 3] : 1.0;
 
-                        // 对切线应用全局旋转
-                        // 切线是向量，故使用 transformNormal（仅旋转）
-                        const transformedTangent = Vector3.transformNormal(new Vector3(tx, ty, tz), globalMatrix);
+                        // 与旧实现相同使用 finalMatrix 的 3x3 部分；展开运算并归一化
+                        const transformedTangent = normalizeVector3(
+                            tx * f11 + ty * f21 + tz * f31,
+                            tx * f12 + ty * f22 + tz * f32,
+                            tx * f13 + ty * f23 + tz * f33
+                        );
 
-                        mesh.tangents.push(new Vector4(transformedTangent.x, transformedTangent.y, transformedTangent.z, tw));
-                        face.tangentIndices.push(mesh.tangents.length - 1);
+                        const corner = cornerIndex + j;
+                        tangentArray![corner * 4] = transformedTangent.x;
+                        tangentArray![corner * 4 + 1] = transformedTangent.y;
+                        tangentArray![corner * 4 + 2] = transformedTangent.z;
+                        tangentArray![corner * 4 + 3] = tw;
+                        face.tangentIndices.push(corner);
                     }
                 }
 
+                cornerIndex += currentFaceIndices.length;
                 mesh.faces.push(face);
                 currentFaceIndices = [];
                 polygonIndex++;
             }
         }
+
+        // 将预分配的法线/UV/颜色/切线数组挂到网格上（未启用对应图层时为 undefined）
+        mesh.normals = normalArray ?? undefined;
+        mesh.textureCoordinates = uvArray ?? undefined;
+        mesh.colors = colorArray ?? undefined;
+        mesh.tangents = tangentArray ?? undefined;
 
         // 后处理：三角化面片
         const newFaces: Face[] = [];
@@ -3254,8 +3384,8 @@ export class FBXLoader {
         return mesh;
     }
 
-    #triangulatePolygon(face: Face, vertices: Vector4[]): Face[] {
-        const indices = face.vertexIndices;
+    #triangulatePolygon(face: Face, vertices: Float32Array): Face[] {
+        const indices = face.vertexIndices as number[];
         const numVerts = indices.length;
         const resultFaces: Face[] = [];
 
@@ -3294,7 +3424,12 @@ export class FBXLoader {
 
         // 使用耳切法处理凹多边形
         // 1. 投影到二维平面
-        const polyVerts = indices.map(idx => vertices[idx]);
+        // 顶点为 Float32Array（每顶点 4 个 float：xyzw），取 xyz 用于耳切法投影/绕向判断
+        const polyVerts = indices.map(idx => ({
+            x: vertices[idx * 4],
+            y: vertices[idx * 4 + 1],
+            z: vertices[idx * 4 + 2]
+        }));
 
         // 计算法线向量（用于选择投影平面）
         let nx = 0, ny = 0, nz = 0;
@@ -3492,11 +3627,21 @@ export class FBXLoader {
         return (u >= -epsilon) && (v >= -epsilon) && (u + v < 1 + epsilon);
     }
 
-    #getNodeTransformProperties(node: FBXNode): { translation: {x:number, y:number, z:number}, rotation: {x:number, y:number, z:number}, scaling: {x:number, y:number, z:number}, preRotation: {x:number, y:number, z:number} } {
-        let translation = { x: 0, y: 0, z: 0 };
-        let rotation = { x: 0, y: 0, z: 0 };
-        let scaling = { x: 1, y: 1, z: 1 };
-        let preRotation = { x: 0, y: 0, z: 0 };
+    #getNodeTransformProperties(node: FBXNode | undefined): FBXTransformProperties {
+        const result: FBXTransformProperties = {
+            translation: fbxIdentityVector(),
+            rotation: fbxIdentityVector(),
+            scaling: fbxUnitVector(),
+            rotationOrder: 0,
+            preRotation: fbxIdentityVector(),
+            postRotation: fbxIdentityVector(),
+            rotationOffset: fbxIdentityVector(),
+            rotationPivot: fbxIdentityVector(),
+            scalingOffset: fbxIdentityVector(),
+            scalingPivot: fbxIdentityVector(),
+            inheritType: 0
+        };
+        if (!node) return result;
 
         const propertiesNode = node.children.find(n => n.name === "Properties70" || n.name === "Properties60");
         if (propertiesNode) {
@@ -3505,31 +3650,47 @@ export class FBXLoader {
                 const isProperty = prop.name === "Property";
 
                 if ((isP || isProperty) && prop.properties.length >= 4) {
-                    const propName = prop.properties[0] as string;
+                    const propName = String(prop.properties[0]);
                     const valIdx = isP ? 4 : 3;
 
-                    if (prop.properties.length >= valIdx + 3) {
-                        const val1 = prop.properties[valIdx] as number;
-                        const val2 = prop.properties[valIdx + 1] as number;
-                        const val3 = prop.properties[valIdx + 2] as number;
+                    const scalar = Number(prop.properties[valIdx]);
+                    if (propName === "RotationOrder" && Number.isFinite(scalar)) {
+                        result.rotationOrder = Math.trunc(scalar);
+                        continue;
+                    }
+                    if (propName === "InheritType" && Number.isFinite(scalar)) {
+                        result.inheritType = Math.trunc(scalar);
+                        continue;
+                    }
+                    if (prop.properties.length < valIdx + 3) continue;
 
-                        if (propName === "Lcl Translation") {
-                            translation = { x: val1, y: val2, z: val3 };
-                        } else if (propName === "Lcl Rotation") {
-                            rotation = { x: val1, y: val2, z: val3 };
-                        } else if (propName === "Lcl Scaling") {
-                            scaling = { x: val1, y: val2, z: val3 };
-                        } else if (propName === "PreRotation") {
-                            preRotation = { x: val1, y: val2, z: val3 };
-                        }
+                    const vector = {
+                        x: Number(prop.properties[valIdx]),
+                        y: Number(prop.properties[valIdx + 1]),
+                        z: Number(prop.properties[valIdx + 2])
+                    };
+                    if (!Number.isFinite(vector.x) || !Number.isFinite(vector.y) || !Number.isFinite(vector.z)) {
+                        continue;
+                    }
+
+                    switch (propName) {
+                        case "Lcl Translation": result.translation = vector; break;
+                        case "Lcl Rotation": result.rotation = vector; break;
+                        case "Lcl Scaling": result.scaling = vector; break;
+                        case "PreRotation": result.preRotation = vector; break;
+                        case "PostRotation": result.postRotation = vector; break;
+                        case "RotationOffset": result.rotationOffset = vector; break;
+                        case "RotationPivot": result.rotationPivot = vector; break;
+                        case "ScalingOffset": result.scalingOffset = vector; break;
+                        case "ScalingPivot": result.scalingPivot = vector; break;
                     }
                 }
             }
         }
-        return { translation, rotation, scaling, preRotation };
+        return result;
     }
 
-    #sampleAnimation(name: string, duration: number, boneCurves: Map<number, { translation?: FBXNode, rotation?: FBXNode, scaling?: FBXNode }>, nodeMap: Map<string | number, FBXNode>, animCurveToNode: Map<string | number, { nodeId: string | number, channel: string }>, boneDefaults?: Map<number, { t: {x:number, y:number, z:number}, r: {x:number, y:number, z:number}, s: {x:number, y:number, z:number}, preRot?: {x:number, y:number, z:number} }>, fps: number = 24, startTime: number = 0): AnimationClip {
+    #sampleAnimation(name: string, duration: number, boneCurves: Map<number, { translation?: FBXNode, rotation?: FBXNode, scaling?: FBXNode }>, nodeMap: Map<string | number, FBXNode>, animCurveToNode: Map<string | number, { nodeId: string | number, channel: string }>, boneDefaults?: Map<number, FBXTransformProperties>, fps: number = 24, startTime: number = 0): AnimationClip {
         const frameTime = 1.0 / fps;
         // 计算帧数：使用 floor 确保常规帧不超过 duration
         const totalFrames = Math.floor(duration * fps);
@@ -3546,12 +3707,13 @@ export class FBXLoader {
         for (const time of sampleTimes) {
             const evalTime = startTime + time; // Use global time for curve evaluation
 
-            for (const [boneIdx, curves] of boneCurves) {
-                const def = boneDefaults?.get(boneIdx);
-                let tx = def?.t?.x ?? 0, ty = def?.t?.y ?? 0, tz = def?.t?.z ?? 0;
-                let rx = def?.r?.x ?? 0, ry = def?.r?.y ?? 0, rz = def?.r?.z ?? 0;
-                let sx = def?.s?.x ?? 1, sy = def?.s?.y ?? 1, sz = def?.s?.z ?? 1;
-                const preR = def?.preRot;
+            const bonesToSample = boneDefaults?.keys() ?? boneCurves.keys();
+            for (const boneIdx of bonesToSample) {
+                const curves = boneCurves.get(boneIdx) ?? {};
+                const base = boneDefaults?.get(boneIdx) ?? this.#getNodeTransformProperties(undefined);
+                let tx = base.translation.x, ty = base.translation.y, tz = base.translation.z;
+                let rx = base.rotation.x, ry = base.rotation.y, rz = base.rotation.z;
+                let sx = base.scaling.x, sy = base.scaling.y, sz = base.scaling.z;
 
                 if (curves.translation) {
                     tx = this.#getCurveValue(evalTime, curves.translation, "d|X", nodeMap, animCurveToNode) ?? tx;
@@ -3569,40 +3731,12 @@ export class FBXLoader {
                     sz = this.#getCurveValue(evalTime, curves.scaling, "d|Z", nodeMap, animCurveToNode) ?? sz;
                 }
 
-                // 构建 Lcl Rotation 矩阵（动画旋转）
-                const rotationX = Matrix.createRotationX(rx * Math.PI / 180);
-                const rotationY = Matrix.createRotationY(ry * Math.PI / 180);
-                const rotationZ = Matrix.createRotationZ(rz * Math.PI / 180);
-                
-                // FBX 旋转顺序：Rx * Ry * Rz（XYZ 欧拉角）
-                let rotationMatrix = Matrix.multiply(rotationX, rotationY);
-                rotationMatrix = Matrix.multiply(rotationMatrix, rotationZ);
-
-                // 处理 PreRotation：
-                // PreRotation 是在 Lcl Rotation 之前应用的额外旋转
-                // 在行向量约定下（v' = v * M），变换应该从左到右按应用顺序排列
-                // 最终旋转 = LclRotation * PreRotation
-                // 这对于眼睛骨骼等具有大角度 PreRotation 的骨骼至关重要
-                if (preR && (preR.x !== 0 || preR.y !== 0 || preR.z !== 0)) {
-                    const preRotX = Matrix.createRotationX(preR.x * Math.PI / 180);
-                    const preRotY = Matrix.createRotationY(preR.y * Math.PI / 180);
-                    const preRotZ = Matrix.createRotationZ(preR.z * Math.PI / 180);
-                    
-                    // PreRotation 也使用 XYZ 顺序
-                    let preRotMatrix = Matrix.multiply(preRotX, preRotY);
-                    preRotMatrix = Matrix.multiply(preRotMatrix, preRotZ);
-                    
-                    // 最终旋转 = LclRotation * PreRotation（行向量约定）
-                    rotationMatrix = Matrix.multiply(rotationMatrix, preRotMatrix);
-                }
-
-                // Apply Scale: S * R
-                const scaling = Matrix.createScale(sx, sy, sz);
-                let m = Matrix.multiply(scaling, rotationMatrix);
-
-                // Apply Translation: S * R * T
-                const translation = Matrix.createTranslation(new Vector3(tx, ty, tz));
-                const transform = Matrix.multiply(m, translation);
+                const transform = fbxComposeLocalTransform({
+                    ...base,
+                    translation: { x: tx, y: ty, z: tz },
+                    rotation: { x: rx, y: ry, z: rz },
+                    scaling: { x: sx, y: sy, z: sz }
+                });
 
                 keyframes.push({
                     boneIndex: boneIdx,
@@ -3880,12 +4014,12 @@ export class FBXLoader {
                 if(durationSec <= 0) durationSec = 1.0;
 
                 // Gather defaults
-                const boneDefaults = new Map<number, { t: {x:number, y:number, z:number}, r: {x:number, y:number, z:number}, s: {x:number, y:number, z:number}, preRot?: {x:number, y:number, z:number} }>();
+                const boneDefaults = new Map<number, FBXTransformProperties>();
                 for(const [boneId, boneIdx] of boneIdToIndex) {
                     if (nodeMap.has(boneId)) {
                         const node = nodeMap.get(boneId)!;
                         const tf = this.#getNodeTransformProperties(node);
-                        boneDefaults.set(boneIdx, { t: tf.translation, r: tf.rotation, s: tf.scaling, preRot: tf.preRotation });
+                        boneDefaults.set(boneIdx, tf);
                     }
                 }
 

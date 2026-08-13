@@ -1,2 +1,2 @@
-import{a,b}from"./chunk-TSM7GKD7.js";import"./chunk-OSYJR5WM.js";import"./chunk-44TRBWBV.js";export{a as MTLLoader,b as default};
+import{a,b}from"./chunk-2MBYBYLS.js";import"./chunk-OSYJR5WM.js";import"./chunk-TLKA7ORC.js";export{a as MTLLoader,b as default};
 //# sourceMappingURL=mtl.js.map

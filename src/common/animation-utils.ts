@@ -37,14 +37,16 @@ export interface AnimationClip {
 export interface SkinningData {
     /** 动画片段字典 (动画名 -> 片段)。 */
     animationClips: { [name: string]: AnimationClip };
-    /** 绑定姿势矩阵列表。 */
-    bindPose: Matrix[];
-    /** 绑定逆矩阵列表。 */
-    inverseBindPose: Matrix[];
-    /** 骨骼层级列表 (每个骨骼的父索引)。 */
-    skeletonHierarchy: number[];
+    /** 绑定姿势矩阵（每骨骼 16 个 float，行主序，连续排列）。 */
+    bindPose: Float32Array;
+    /** 绑定逆矩阵（每骨骼 16 个 float，行主序，连续排列）。 */
+    inverseBindPose: Float32Array;
+    /** 骨骼层级（每个骨骼的父索引，根为 -1）。 */
+    skeletonHierarchy: Int32Array;
     /** 骨骼名称列表。 */
     boneNames?: string[];
+    /** FBX 变换继承模式：0=RrSs，1=RSrs，2=Rrs。 */
+    inheritTypes?: Uint8Array;
 }
 
 /** 关节（骨骼）信息。 */
@@ -65,10 +67,12 @@ export interface JointInfo {
 export interface SkinInfo {
     /** 关节数组。 */
     joints: JointInfo[];
-    /** 每个顶点的索引数组（每个元素为关节索引数组）。 */
-    jointIndices: number[][];
-    /** 每个顶点的权重数组（对应 jointIndices）。 */
-    jointWeights: number[][];
+    /** 每顶点影响数据在扁平数组中的起始偏移（长度 = 顶点数 + 1，末尾为总影响数）。 */
+    jointOffsets: Uint32Array;
+    /** 扁平化关节索引（按顶点顺序连续排列）。 */
+    jointIndices: Uint32Array;
+    /** 扁平化权重（与 jointIndices 一一对应）。 */
+    jointWeights: Float32Array;
 }
 
 /**
@@ -262,6 +266,14 @@ export class AnimationSampler {
         
         const prevFrame = keyframes[left];
         const nextFrame = keyframes[right];
+
+        const epsilon = 1e-7;
+        if (Math.abs(time - prevFrame.time) <= epsilon) {
+            return this.getMatrix(prevFrame.transform);
+        }
+        if (Math.abs(time - nextFrame.time) <= epsilon) {
+            return this.getMatrix(nextFrame.transform);
+        }
         
         // 计算插值因子
         const duration = nextFrame.time - prevFrame.time;

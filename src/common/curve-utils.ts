@@ -208,7 +208,7 @@ export class CurveUtils {
      * 曲线镶嵌处理。
      * @param mesh 网格对象。
      */
-    public static tessellateCurves(mesh: Mesh): void {
+    public static tessellateCurves(mesh: any): void {
         for (const curve of mesh.curves) {
             const step = curve.step || 10;
             let basis = curve.basisMatrix;
@@ -225,7 +225,7 @@ export class CurveUtils {
             const stride = curve.type.includes("bezier") ? degree : 1;
 
             for (let i = 0; i + degree < numCP; i += stride) {
-                const controlPoints = curve.vertexIndices.slice(i, i + degree + 1).map(idx => mesh.vertices[idx]);
+                const controlPoints = curve.vertexIndices.slice(i, i + degree + 1).map((idx: number) => mesh.vertices[idx]);
 
                 let prevIdx = -1;
                 for (let j = 0; j <= step; j++) {
@@ -248,7 +248,7 @@ export class CurveUtils {
      * 曲面镶嵌处理。
      * @param mesh 网格对象。
      */
-    public static tessellateSurfaces(mesh: Mesh): void {
+    public static tessellateSurfaces(mesh: any): void {
         for (const surf of mesh.surfaces) {
             const stepU = surf.stepU || 10;
             const stepV = surf.stepV || 10;

@@ -13,6 +13,8 @@ import {
     GeometryType,
     MeshUtils,
     CurveUtils,
+    toTypedArrays,
+    toRawArrays,
 } from "./common.js";
 import { MTLLoader } from "./mtl.js";
 
@@ -110,7 +112,7 @@ export class OBJLoader {
             // 处理行连接符
             content = content.replace(/\\\r?\n/g, " ");
 
-            const mesh: Mesh = {
+            const mesh: any = {
                 type: GeometryType.Mesh,
                 name: "",
                 vertices: [],
@@ -472,7 +474,7 @@ export class OBJLoader {
                         // 结束语句，此解析器结构不需要操作
                         break;
                     case "f":
-                        const face: Face = {
+                        const face: any = {
                             vertexIndices: [],
                             textureIndices: [],
                             normalIndices: [],
@@ -514,7 +516,7 @@ export class OBJLoader {
                 }
             }
 
-            return model;
+            return toTypedArrays(model);
         });
         return OBJLoader.prototype.parse.apply(this, params);
     }
@@ -527,6 +529,8 @@ export class OBJLoader {
     public process(model: Model): Model;
     public process(...params: any): any {
         OBJLoader.prototype.process = overload([Object], function (this: OBJLoader, model: any) {
+            // process() 的输入可能是 parse() 已转换的 TypedArray 输出，先还原为内部表示再处理
+            model = toRawArrays(model);
             for (const mesh of model.meshes) {
                 CurveUtils.tessellateCurves(mesh);
                 CurveUtils.tessellateSurfaces(mesh);
@@ -534,7 +538,7 @@ export class OBJLoader {
                 MeshUtils.calculateNormals(mesh);
                 MeshUtils.calculateTangents(mesh);
             }
-            return model;
+            return toTypedArrays(model);
         });
         return OBJLoader.prototype.process.apply(this, params);
     }

@@ -17,7 +17,7 @@ export class MeshUtils {
      * 三角化网格中的面（扇形三角化）。
      * @param mesh 网格对象。
      */
-    public static triangulate(mesh: Mesh): void {
+    public static triangulate(mesh: any): void {
         const newFaces: Face[] = [];
         for (const face of mesh.faces) {
             if (face.vertexIndices.length <= 3) {
@@ -63,7 +63,7 @@ export class MeshUtils {
      * 计算网格的法线。
      * @param mesh 网格对象。
      */
-    public static calculateNormals(mesh: Mesh): void {
+    public static calculateNormals(mesh: any): void {
         // 1. 计算面法线
         const faceNormals: Vector3[] = [];
         for (const face of mesh.faces) {
@@ -87,7 +87,7 @@ export class MeshUtils {
         // 键: vertexIndex_smoothingGroup
         const smoothNormals: { [key: string]: Vector3 } = {};
 
-        mesh.faces.forEach((face, faceIndex) => {
+        mesh.faces.forEach((face: Face, faceIndex: number) => {
             const sg = face.smoothingGroup || 0;
             if (sg === 0) return; // 平面着色，稍后处理
 
@@ -107,7 +107,7 @@ export class MeshUtils {
         }
 
         // 3. 将法线分配给面
-        mesh.faces.forEach((face, faceIndex) => {
+        mesh.faces.forEach((face: Face, faceIndex: number) => {
             // 仅在缺失时生成
             if (face.normalIndices.length > 0) return;
 
@@ -126,7 +126,7 @@ export class MeshUtils {
                 }
 
                 mesh.normals.push(normal);
-                face.normalIndices.push(mesh.normals.length - 1);
+                (face.normalIndices as number[]).push(mesh.normals.length - 1);
             }
         });
     }
@@ -135,7 +135,7 @@ export class MeshUtils {
      * 计算网格的切线。
      * @param mesh 网格对象。
      */
-    public static calculateTangents(mesh: Mesh): void {
+    public static calculateTangents(mesh: any): void {
         // 累积切线和副切线的临时存储
         // 键: vertexIndex_textureIndex_normalIndex_smoothingGroup
         const tan1Accum: { [key: string]: Vector3 } = {};
@@ -203,7 +203,7 @@ export class MeshUtils {
         }
 
         // 将切线分配给面
-        mesh.faces.forEach((face, f) => {
+        mesh.faces.forEach((face: Face, f: number) => {
             if (face.vertexIndices.length < 3 || face.textureIndices.length < 3 || face.normalIndices.length < 3) {
                 return;
             }
@@ -226,7 +226,7 @@ export class MeshUtils {
 
                 if (!t || !t2 || !n) {
                     mesh.tangents.push(new Vector4(1, 0, 0, 1));
-                    face.tangentIndices.push(mesh.tangents.length - 1);
+                    (face.tangentIndices as number[]).push(mesh.tangents.length - 1);
                     continue;
                 }
 
@@ -242,7 +242,7 @@ export class MeshUtils {
                 const w = (Vector3.dot(this.tempVec3_4, t2) < 0.0) ? -1.0 : 1.0;
 
                 mesh.tangents.push(new Vector4(tangent.x, tangent.y, tangent.z, w));
-                face.tangentIndices.push(mesh.tangents.length - 1);
+                (face.tangentIndices as number[]).push(mesh.tangents.length - 1);
             }
         });
     }

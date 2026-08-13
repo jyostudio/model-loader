@@ -1,7 +1,13 @@
 {
   "name": "@jyostudio/model-loader",
-  "version": "0.0.1",
+  "version": "1.0.0",
   "description": "A JavaScript library for loading and parsing .obj or .fbx model files, suitable for both browser and Node.js environments.",
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
   "source": "src/index.ts",
   "main": "dist/index.js",
   "unpkg": "dist/index.js",
@@ -16,8 +22,9 @@
     "build:types": "tsc --emitDeclarationOnly",
     "build:js": "node scripts/build.js",
     "build:benchmark": "node scripts/build-benchmark.js",
-    "test:build": "node scripts/build-test.js",
-    "test": "npm run test:build",
+    "test:fbx": "node test/fbx-regression.mjs",
+    "test:fbx:compat": "node test/fbx-compatibility.mjs",
+    "test": "npm run build:types && npm run build:js && npm run test:fbx && npm run test:fbx:compat",
     "doc": "typedoc --options typedoc.json"
   },
   "repository": {

@@ -1,5 +1,4 @@
 import { Vector3, Vector4 } from "@jyostudio/geometry";
-import type { Mesh } from "../common";
 /**
  * 曲线/曲面处理工具类。
  * 提供贝塞尔/B样条基矩阵、曲线/曲面点评估等功能。
@@ -55,11 +54,11 @@ export declare class CurveUtils {
      * 曲线镶嵌处理。
      * @param mesh 网格对象。
      */
-    static tessellateCurves(mesh: Mesh): void;
+    static tessellateCurves(mesh: any): void;
     /**
      * 曲面镶嵌处理。
      * @param mesh 网格对象。
      */
-    static tessellateSurfaces(mesh: Mesh): void;
+    static tessellateSurfaces(mesh: any): void;
 }
 export default CurveUtils;

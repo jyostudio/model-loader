@@ -1,4 +1,4 @@
-import { Vector3, Vector4 } from "@jyostudio/geometry";
+import { Vector3 } from "@jyostudio/geometry";
 import { AnimationSampler, type DecomposedTransform, type Keyframe, type AnimationClip, type SkinningData, type JointInfo, type SkinInfo } from "./common/animation-utils";
 export { AnimationSampler, type DecomposedTransform, type Keyframe, type AnimationClip, type SkinningData, type JointInfo, type SkinInfo };
 /**
@@ -6,16 +6,16 @@ export { AnimationSampler, type DecomposedTransform, type Keyframe, type Animati
  * @interface
  */
 export interface Face {
-    /** 顶点索引数组。 */
-    vertexIndices: number[];
-    /** 纹理坐标索引数组。 */
-    textureIndices: number[];
-    /** 法线索引数组。 */
-    normalIndices: number[];
-    /** 颜色索引数组。 */
-    colorIndices?: number[];
-    /** 切线索引数组。 */
-    tangentIndices: number[];
+    /** 顶点索引（解析完成后为 Uint32Array；加载器内部构建阶段为 number[]）。 */
+    vertexIndices: number[] | Uint32Array;
+    /** 纹理坐标索引（解析完成后为 Uint32Array）。 */
+    textureIndices: number[] | Uint32Array;
+    /** 法线索引（解析完成后为 Uint32Array）。 */
+    normalIndices: number[] | Uint32Array;
+    /** 颜色索引（解析完成后为 Uint32Array）。 */
+    colorIndices?: number[] | Uint32Array;
+    /** 切线索引（解析完成后为 Uint32Array）。 */
+    tangentIndices: number[] | Uint32Array;
     /** 材质名称。 */
     material?: string;
     /** 组名称。 */
@@ -206,18 +206,18 @@ export interface Mesh {
     type?: GeometryType;
     /** 网格名称。 */
     name: string;
-    /** 顶点数组。 */
-    vertices: Vector4[];
-    /** 纹理坐标数组。 */
-    textureCoordinates: Vector3[];
-    /** 法线数组。 */
-    normals: Vector3[];
-    /** 颜色数组。 */
-    colors?: Vector3[];
-    /** 切线数组。 */
-    tangents: Vector4[];
-    /** 参数顶点数组。 */
-    parameterVertices: Vector4[];
+    /** 顶点位置（每顶点 4 个 float：xyzw，按顶点顺序连续排列）。 */
+    vertices: Float32Array;
+    /** 纹理坐标（每项 2 个 float：uv）。 */
+    textureCoordinates?: Float32Array;
+    /** 法线（每项 3 个 float：xyz，由 face.normalIndices 引用）。 */
+    normals?: Float32Array;
+    /** 顶点颜色（每项 3 个 float：rgb）。 */
+    colors?: Float32Array;
+    /** 切线（每项 4 个 float：xyzw）。 */
+    tangents?: Float32Array;
+    /** 参数顶点（每项 4 个 float：xyzw）。 */
+    parameterVertices?: Float32Array;
     /** 面数组。 */
     faces: Face[];
     /** 点数组。 */
@@ -266,6 +266,8 @@ export interface Model {
     animationClips?: {
         [name: string]: AnimationClip;
     };
+    /** FBX 引用但未内嵌的外部动画文件。 */
+    externalAnimationFiles?: string[];
 }
 /**
  * 纹理贴图接口。
@@ -274,6 +276,8 @@ export interface Model {
 export interface TextureMap {
     /** 纹理文件路径。 */
     file: string;
+    /** FBX 内嵌纹理内容。二进制 FBX 使用字节数组，ASCII FBX 可使用 Base64 字符串。 */
+    embeddedContent?: Uint8Array | string;
     /** 纹理选项。 */
     options?: {
         /** 水平混合。 */
@@ -397,4 +401,4 @@ export interface Material {
     textures?: TextureMap[];
 }
 export { MatrixPool, Vector3Pool, QuaternionPool, GeometryPools } from "./common/pool";
-export { MeshUtils, CurveUtils, NurbsUtils, MatrixUtils } from "./common/index";
+export { MeshUtils, CurveUtils, NurbsUtils, MatrixUtils, toTypedArrays, toRawArrays, flattenSkinInfluences } from "./common/index";

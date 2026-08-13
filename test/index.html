@@ -1,0 +1,2187 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="icon" href="data:,">
+    <title>OBJ Loader WebGPU Test</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background: #222;
+            color: #eee;
+            font-family: sans-serif;
+        }
+
+        canvas {
+            display: block;
+            width: 100vw;
+            height: 100vh;
+        }
+
+        #info {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 15px;
+            border-radius: 5px;
+        }
+
+        #controls {
+            position: absolute;
+            top: 10px;
+            right: 10px;
+            padding: 10px;
+            border-radius: 5px;
+            background: rgba(0, 0, 0, 0.7);
+            color: white;
+        }
+
+        #modelSelect,
+        #loadBtn {
+            padding: 5px;
+        }
+
+        #loadBtn {
+            cursor: pointer;
+        }
+
+        .model-options {
+            margin-top: 5px;
+        }
+
+        #animControls {
+            display: none;
+            margin-top: 10px;
+            padding-top: 10px;
+            border-top: 1px solid #555;
+        }
+
+        #animSelect {
+            width: 100%;
+            margin-bottom: 5px;
+        }
+
+        .anim-row {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        .anim-row + .anim-row {
+            margin-top: 5px;
+        }
+
+        .anim-button {
+            padding: 2px 8px;
+        }
+
+        #animProgress {
+            flex-grow: 1;
+        }
+
+        #animTime {
+            min-width: 40px;
+            font-size: 12px;
+        }
+
+        #frameInfo {
+            margin-left: 10px;
+            font-size: 12px;
+        }
+
+        #boneLabelsContainer {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            pointer-events: none;
+            overflow: hidden;
+        }
+
+        .bone-label {
+            position: absolute;
+            color: #ffff00;
+            font-size: 10px;
+            text-shadow: 1px 1px 1px #000, -1px -1px 1px #000, 1px -1px 1px #000, -1px 1px 1px #000;
+            white-space: nowrap;
+            pointer-events: none;
+            transform: translate(-50%, -100%);
+        }
+    </style>
+    <!-- Import map removed as dependencies are now bundled -->
+    <!-- <script type="importmap"> ... </script> -->
+</head>
+
+<body>
+    <div id="info">
+        <h2>OBJ/FBX Loader WebGPU Test</h2>
+        <div id="status">Initializing WebGPU...</div>
+        <div id="stats"></div>
+    </div>
+    <div id="controls">
+        <label for="modelSelect">Model</label>
+        <select id="modelSelect">
+            <option value="../test-assets/dude/dude.fbx">dude (FBX)</option>
+            <option value="../test-assets/boy/boyBli.fbx">boyBli</option>
+            <option value="../test-assets/ml/ml.fbx">柳梦璃 (FBX)</option>
+            <option value="../test-assets/office-desk/base_basic_shaded.fbx">office-desk</option>
+            <option
+                value="../test-assets/Nintendo_Switch_Pro_Controller_uv_baking/Nintendo_Switch_Pro_Controller_uv_baking.fbx">
+                Nintendo_Switch_Pro_Controller_uv_baking (FBX)</option>
+            <option
+                value="../test-assets/Nintendo_Switch_Pro_Controller_uv_baking/Nintendo_Switch_Pro_Controller_uv_baking.obj">
+                Nintendo_Switch_Pro_Controller_uv_baking (OBJ)</option>
+            <option value="../test-assets/nurbs.fbx">nurbs (FBX)</option>
+            <option value="../test-assets/dude/dude-二进制.fbx">dude-二进制 (FBX)</option>
+            <option value="../test-assets/dude/dude-高版本ASCII.fbx">dude-高版本ASCII (FBX)</option>
+            <option value="../test-assets/dude/dude-高版本二进制.fbx">dude-高版本二进制 (FBX)</option>
+            <option value="../test-assets/Samba Dancing-ASCII.fbx">Samba Dancing-ASCII (FBX)</option>
+            <option value="../test-assets/Samba Dancing-Bit-2006.fbx">Samba Dancing-Bit-2006 (FBX)</option>
+            <option value="../test-assets/Samba Dancing-Ascii-2006.fbx">Samba Dancing-ASCII-2006 (FBX)</option>
+            <option value="../test-assets/teapot高版本.fbx">teapot高版本 (FBX)</option>
+            <option value="../test-assets/teapot.fbx">teapot (FBX)</option>
+            <option value="../test-assets/box.fbx">box (FBX)</option>
+            <option value="../test-assets/box高版本.fbx">box高版本 (FBX)</option>
+            <option value="../test-assets/Samba Dancing.fbx">Samba Dancing (FBX)</option>
+            <option value="../test-assets/suzanne.obj">suzanne (OBJ)</option>
+            <option value="../test-assets/Nintendo_Switch_Pro_Controller/Nintendo_Switch_Pro_Controller.obj">Pro
+                Controller (OBJ)</option>
+            <option value="../test-assets/Nintendo_Switch_Pro_Controller_fbx/Nintendo_Switch_Pro_Controller-ascii.fbx">
+                Pro Controller (FBX ASCII)</option>
+            <option value="../test-assets/Nintendo_Switch_Pro_Controller_fbx/Nintendo_Switch_Pro_Controller.fbx">Pro
+                Controller (FBX Binary)</option>
+        </select>
+        <button id="loadBtn">Load</button>
+        <div class="model-options">
+            <label><input type="checkbox" id="showFaces" checked> Faces</label>
+            <label><input type="checkbox" id="showLines"> Lines</label>
+            <label><input type="checkbox" id="showPoints"> Points</label>
+            <label><input type="checkbox" id="showSkeleton"> Skeleton</label>
+            <label><input type="checkbox" id="showBoneNames"> Bone Names</label>
+        </div>
+        <div id="animControls">
+            <label for="animSelect">Animation</label>
+            <select id="animSelect"></select>
+            <div class="anim-row">
+                <button id="animPlayBtn" class="anim-button">Play</button>
+                <input type="range" id="animProgress" min="0" max="100" value="0" step="0.1" aria-label="Animation progress">
+                <span id="animTime">0.0s</span>
+            </div>
+            <div class="anim-row">
+                <button id="prevFrameBtn" class="anim-button">◀ Prev</button>
+                <button id="nextFrameBtn" class="anim-button">Next ▶</button>
+                <span id="frameInfo">Frame: 0 / 0</span>
+            </div>
+        </div>
+    </div>
+    <canvas id="gpuCanvas"></canvas>
+    <div id="boneLabelsContainer"></div>
+
+    <script type="module">
+        import { OBJLoader, FBXLoader, BoundingBox, Vector3 } from '../dist/index.js';
+
+        function calculateBoundingBox(mesh) {
+            let minX = Infinity, minY = Infinity, minZ = Infinity;
+            let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+
+            if (mesh.vertices.length === 0) {
+                return new BoundingBox(
+                    new Vector3(0, 0, 0),
+                    new Vector3(0, 0, 0)
+                );
+            }
+
+            // 顶点为 Float32Array，每顶点 4 个 float（xyzw）
+            for (let i = 0; i < mesh.vertices.length; i += 4) {
+                const vx = mesh.vertices[i];
+                const vy = mesh.vertices[i + 1];
+                const vz = mesh.vertices[i + 2];
+                minX = Math.min(minX, vx);
+                minY = Math.min(minY, vy);
+                minZ = Math.min(minZ, vz);
+                maxX = Math.max(maxX, vx);
+                maxY = Math.max(maxY, vy);
+                maxZ = Math.max(maxZ, vz);
+            }
+
+            return new BoundingBox(
+                new Vector3(minX, minY, minZ),
+                new Vector3(maxX, maxY, maxZ)
+            );
+        }
+
+        const statusDiv = document.getElementById('status');
+        const statsDiv = document.getElementById('stats');
+        const modelSelect = document.getElementById('modelSelect');
+        const loadBtn = document.getElementById('loadBtn');
+
+        // Global render state
+        let vertexBuffer;
+        let vertexCount = 0;
+        let lineVertexBuffer;
+        let lineVertexCount = 0;
+        let skeletonLineBuffer;
+        let skeletonLineCount = 0;
+        let skeletonPointBuffer;
+        let skeletonPointCount = 0;
+        let albedoTexture;
+        let materialBuffers = []; // [{name, buffer, count}]
+        let materialBindGroups = {};
+        let materialUniformBuffers = [];
+        let sceneTextures = []; // 每次加载创建的纹理，切换模型时统一销毁
+        let cameraDistance = 3.0;
+        let sceneLoading = false;
+
+        // Bone label elements
+        let boneLabelElements = [];
+        const boneLabelsContainer = document.getElementById('boneLabelsContainer');
+
+        // Function to create bone label elements
+        function createBoneLabels(boneNames) {
+            // Clear existing labels
+            boneLabelElements.forEach(el => el.remove());
+            boneLabelElements = [];
+
+            if (!boneNames || boneNames.length === 0) return;
+
+            for (let i = 0; i < boneNames.length; i++) {
+                const label = document.createElement('div');
+                label.className = 'bone-label';
+                label.textContent = boneNames[i];
+                label.style.display = 'none';
+                boneLabelsContainer.appendChild(label);
+                boneLabelElements.push(label);
+            }
+        }
+
+        // Function to update bone label positions
+        function updateBoneLabels(globalTransforms, mvpMatrix, canvasWidth, canvasHeight, show) {
+            if (!show || boneLabelElements.length === 0) {
+                boneLabelElements.forEach(el => el.style.display = 'none');
+                return;
+            }
+
+            for (let i = 0; i < boneLabelElements.length; i++) {
+                const label = boneLabelElements[i];
+
+                if (!globalTransforms || !globalTransforms[i]) {
+                    label.style.display = 'none';
+                    continue;
+                }
+
+                const mat = globalTransforms[i];
+                // Get world position from transform matrix
+                const worldPos = [mat[12], mat[13], mat[14], 1.0];
+
+                // Transform to clip space
+                const clipPos = transformVec4(mvpMatrix, worldPos);
+
+                // Perspective divide
+                if (clipPos[3] <= 0) {
+                    label.style.display = 'none';
+                    continue;
+                }
+
+                const ndcX = clipPos[0] / clipPos[3];
+                const ndcY = clipPos[1] / clipPos[3];
+                const ndcZ = clipPos[2] / clipPos[3];
+
+                // Check if in view frustum
+                if (ndcX < -1 || ndcX > 1 || ndcY < -1 || ndcY > 1 || ndcZ < -1 || ndcZ > 1) {
+                    label.style.display = 'none';
+                    continue;
+                }
+
+                // Convert to screen coordinates
+                const screenX = (ndcX + 1) * 0.5 * canvasWidth;
+                const screenY = (1 - ndcY) * 0.5 * canvasHeight; // Y is flipped
+
+                label.style.left = screenX + 'px';
+                label.style.top = screenY + 'px';
+                label.style.display = 'block';
+            }
+        }
+
+        // Helper to transform vec4 by matrix
+        function transformVec4(m, v) {
+            return [
+                m[0] * v[0] + m[4] * v[1] + m[8] * v[2] + m[12] * v[3],
+                m[1] * v[0] + m[5] * v[1] + m[9] * v[2] + m[13] * v[3],
+                m[2] * v[0] + m[6] * v[1] + m[10] * v[2] + m[14] * v[3],
+                m[3] * v[0] + m[7] * v[1] + m[11] * v[2] + m[15] * v[3]
+            ];
+        }
+
+        // Animation State
+        let currentModel = null;
+        let animationState = {
+            isPlaying: false,
+            currentTime: 0,
+            duration: 0,
+            clip: null,
+            name: "",
+            boneMatrices: null, // Float32Array for GPU
+            tracks: null, // Pre-processed tracks (legacy, kept for frame stepping UI)
+            sampler: null
+        };
+        let jointStorageBuffer = null;
+        let jointBindGroup = null;
+
+        async function init() {
+            if (!navigator.gpu) {
+                statusDiv.textContent = "WebGPU not supported on this browser.";
+                return;
+            }
+
+            const adapter = await navigator.gpu.requestAdapter();
+            if (!adapter) {
+                statusDiv.textContent = "No appropriate GPUAdapter found.";
+                return;
+            }
+
+            const device = await adapter.requestDevice();
+            const canvas = document.getElementById('gpuCanvas');
+            const context = canvas.getContext('webgpu');
+            const presentationFormat = navigator.gpu.getPreferredCanvasFormat();
+            const sampleCount = 4;
+
+            context.configure({
+                device,
+                format: presentationFormat,
+                alphaMode: 'premultiplied',
+            });
+
+            // Create default fallback texture immediately
+            const createFallbackTexture = () => {
+                const size = 64;
+                const tex = device.createTexture({
+                    size: [size, size, 1],
+                    format: 'rgba8unorm',
+                    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                });
+                const data = new Uint8Array(size * size * 4);
+                for (let i = 0; i < size * size; i++) {
+                    const x = i % size;
+                    const y = Math.floor(i / size);
+                    const check = ((x >> 3) + (y >> 3)) % 2 === 0;
+                    const val = check ? 255 : 0;
+                    data[i * 4] = val;
+                    data[i * 4 + 1] = val;
+                    data[i * 4 + 2] = val;
+                    data[i * 4 + 3] = 255;
+                }
+                device.queue.writeTexture(
+                    { texture: tex },
+                    data,
+                    { bytesPerRow: size * 4 },
+                    [size, size]
+                );
+                return tex;
+            };
+            // Create a white albedo texture (use material diffuse color when no albedo texture)
+            const createWhiteTexture = () => {
+                const size = 1;
+                const tex = device.createTexture({
+                    size: [size, size, 1],
+                    format: 'rgba8unorm',
+                    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                });
+                const data = new Uint8Array([255, 255, 255, 255]);
+                device.queue.writeTexture(
+                    { texture: tex },
+                    data,
+                    { bytesPerRow: 4 },
+                    [size, size]
+                );
+                return tex;
+            };
+            albedoTexture = createWhiteTexture();
+
+            // Create a neutral normal texture (0.5,0.5,1.0) for materials without normal maps
+            const createNeutralNormalTexture = () => {
+                const size = 4;
+                const tex = device.createTexture({
+                    size: [size, size, 1],
+                    format: 'rgba8unorm',
+                    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                });
+                const data = new Uint8Array(size * size * 4);
+                for (let i = 0; i < size * size; i++) {
+                    data[i * 4] = 128;
+                    data[i * 4 + 1] = 128;
+                    data[i * 4 + 2] = 255;
+                    data[i * 4 + 3] = 255;
+                }
+                device.queue.writeTexture(
+                    { texture: tex },
+                    data,
+                    { bytesPerRow: size * 4 },
+                    [size, size]
+                );
+                return tex;
+            };
+            const neutralNormalTexture = createNeutralNormalTexture();
+
+            async function loadScene(url) {
+                sceneLoading = true;
+                loadBtn.disabled = true;
+                statusDiv.textContent = `Loading ${url}...`;
+                let model;
+
+                await device.queue.onSubmittedWorkDone();
+
+                // Reset Animation State
+                animationState = { isPlaying: false, currentTime: 0, duration: 0, clip: null, name: "", boneMatrices: null, tracks: null, sampler: null };
+                document.getElementById('animControls').style.display = 'none';
+
+                // Clear bone labels
+                createBoneLabels([]);
+
+                materialBuffers.forEach(({ buffer }) => buffer.destroy());
+                materialBuffers = [];
+                materialUniformBuffers.forEach(buffer => buffer.destroy());
+                materialUniformBuffers = [];
+                materialBindGroups = {};
+
+                // 释放上一个模型的 JS 侧大对象（例如 boyBli 解析后可达 2GB+ 堆内存），
+                // 并销毁其 GPU 纹理与线框/骨骼缓冲，避免残留拖慢后续加载
+                currentModel = null;
+                sceneTextures.forEach(tex => tex.destroy());
+                sceneTextures = [];
+                if (lineVertexBuffer) { lineVertexBuffer.destroy(); lineVertexBuffer = null; }
+                if (skeletonLineBuffer) { skeletonLineBuffer.destroy(); skeletonLineBuffer = null; }
+                if (skeletonPointBuffer) { skeletonPointBuffer.destroy(); skeletonPointBuffer = null; }
+
+                // Reset Joint Buffer to Identity to prevent ghosting from previous model
+                if (jointStorageBuffer) {
+                    const maxJoints = 256;
+                    const resetJoints = new Float32Array(maxJoints * 16);
+                    for (let i = 0; i < maxJoints; i++) {
+                        const off = i * 16;
+                        resetJoints[off + 0] = 1; resetJoints[off + 5] = 1; resetJoints[off + 10] = 1; resetJoints[off + 15] = 1;
+                    }
+                    device.queue.writeBuffer(jointStorageBuffer, 0, resetJoints);
+                }
+
+                try {
+                    const isFBX = url.toLowerCase().endsWith('.fbx');
+                    const loader = isFBX ? new FBXLoader() : new OBJLoader();
+
+                    // Fetch file content manually since loaders might expect text
+                    // The loaders in dist/index.js usually have a load() method if they extend a base loader,
+                    // but here we are using the classes directly. 
+                    // OBJLoader has a load() method in the provided context? 
+                    // Let's check the previous file content of index.html... 
+                    // It used `await loader.load(objUrl)`.
+                    // Assuming FBXLoader also has load() or we implement a simple fetch wrapper.
+                    // The FBXLoader I wrote only has parse(). I should add load() or fetch here.
+
+                    if (loader.load) {
+                        model = await loader.load(url);
+                    } else {
+                        const response = await fetch(url);
+                        if (isFBX) {
+                            const buffer = await response.arrayBuffer();
+                            model = loader.parse(buffer);
+                        } else {
+                            const text = await response.text();
+                            model = loader.parse(text);
+                        }
+                    }
+
+                    console.dir(model)
+                    currentModel = model;
+                    validateSkinningData(model.skinningData);
+
+                    // Setup Animation UI if data exists
+                    if (model.skinningData && model.skinningData.animationClips) {
+                        if (model.skinningData.skeletonHierarchy.length > 256) {
+                            throw new Error(`Model has ${model.skinningData.skeletonHierarchy.length} bones; the test renderer supports at most 256.`);
+                        }
+                        const clips = model.skinningData.animationClips;
+                        const clipNames = Object.keys(clips);
+                        if (clipNames.length > 0) {
+                            const animControls = document.getElementById('animControls');
+                            animControls.style.display = 'block';
+                            const animSelect = document.getElementById('animSelect');
+                            animSelect.innerHTML = '';
+                            clipNames.forEach(name => {
+                                const opt = document.createElement('option');
+                                opt.value = name;
+                                opt.textContent = name;
+                                animSelect.appendChild(opt);
+                            });
+
+                            const setAnim = (name) => {
+                                animationState.name = name;
+                                animationState.clip = clips[name];
+                                animationState.duration = animationState.clip.duration || 1.0;
+                                animationState.currentTime = 0;
+
+                                // 保留 tracks 用于帧步进 UI（legacy）
+                                const tracks = new Map();
+                                if (animationState.clip.keyframes) {
+                                    for (const kf of animationState.clip.keyframes) {
+                                        if (!tracks.has(kf.boneIndex)) tracks.set(kf.boneIndex, { times: [], values: [] });
+                                        const t = tracks.get(kf.boneIndex);
+                                        t.times.push(kf.time);
+                                        t.values.push(kf.transform);
+                                    }
+                                }
+                                for (const track of tracks.values()) {
+                                    const entries = track.times.map((time, index) => ({ time, value: track.values[index] }));
+                                    entries.sort((a, b) => a.time - b.time);
+                                    track.times = entries.map(entry => entry.time);
+                                    track.values = entries.map(entry => entry.value);
+                                }
+                                animationState.tracks = tracks;
+                            };
+                            setAnim(clipNames[0]);
+                            animSelect.onchange = (e) => setAnim(e.target.value);
+
+                            const playBtn = document.getElementById('animPlayBtn');
+                            playBtn.onclick = () => {
+                                animationState.isPlaying = !animationState.isPlaying;
+                                animationState.lastTime = performance.now() / 1000;
+                                playBtn.textContent = animationState.isPlaying ? 'Pause' : 'Play';
+                            };
+
+                            const progress = document.getElementById('animProgress');
+                            progress.oninput = (e) => {
+                                animationState.currentTime = (parseFloat(e.target.value) / 100) * animationState.duration;
+                                animationState.isPlaying = false;
+                                playBtn.textContent = 'Play';
+                                updateFrameInfo();
+                            };
+
+                            // Frame stepping controls
+                            const prevFrameBtn = document.getElementById('prevFrameBtn');
+                            const nextFrameBtn = document.getElementById('nextFrameBtn');
+
+                            function getFrameCount() {
+                                // Get frame count from first track
+                                if (animationState.tracks && animationState.tracks.size > 0) {
+                                    const firstTrack = animationState.tracks.values().next().value;
+                                    return firstTrack.times.length;
+                                }
+                                return 0;
+                            }
+
+                            function getCurrentFrameIndex() {
+                                if (!animationState.tracks || animationState.tracks.size === 0) return 0;
+                                const firstTrack = animationState.tracks.values().next().value;
+                                const times = firstTrack.times;
+                                const t = animationState.currentTime;
+
+                                // Find closest frame
+                                let closest = 0;
+                                let minDiff = Math.abs(times[0] - t);
+                                for (let i = 1; i < times.length; i++) {
+                                    const diff = Math.abs(times[i] - t);
+                                    if (diff < minDiff) {
+                                        minDiff = diff;
+                                        closest = i;
+                                    }
+                                }
+                                return closest;
+                            }
+
+                            function goToFrame(frameIndex) {
+                                if (!animationState.tracks || animationState.tracks.size === 0) return;
+                                const firstTrack = animationState.tracks.values().next().value;
+                                const times = firstTrack.times;
+
+                                // Clamp frame index
+                                frameIndex = Math.max(0, Math.min(frameIndex, times.length - 1));
+
+                                animationState.currentTime = times[frameIndex];
+                                animationState.isPlaying = false;
+                                playBtn.textContent = 'Play';
+
+                                // Update progress bar
+                                const progressEl = document.getElementById('animProgress');
+                                if (progressEl) {
+                                    progressEl.value = (animationState.currentTime / animationState.duration) * 100;
+                                }
+
+                                updateFrameInfo();
+                            }
+
+                            function updateFrameInfo() {
+                                const frameInfo = document.getElementById('frameInfo');
+                                if (frameInfo) {
+                                    const total = getFrameCount();
+                                    const current = getCurrentFrameIndex();
+                                    frameInfo.textContent = `Frame: ${current} / ${total - 1} (t=${animationState.currentTime.toFixed(4)}s)`;
+                                }
+                            }
+
+                            // Make updateFrameInfo accessible globally for render loop
+                            window.updateFrameInfo = updateFrameInfo;
+
+                            prevFrameBtn.onclick = () => {
+                                const current = getCurrentFrameIndex();
+                                const total = getFrameCount();
+                                // Wrap around: if at first frame, go to last frame
+                                const newFrame = current <= 0 ? total - 1 : current - 1;
+                                goToFrame(newFrame);
+                            };
+
+                            nextFrameBtn.onclick = () => {
+                                const current = getCurrentFrameIndex();
+                                const total = getFrameCount();
+                                // Wrap around: if at last frame, go to first frame
+                                const newFrame = current >= total - 1 ? 0 : current + 1;
+                                goToFrame(newFrame);
+                            };
+
+                            // Initial frame info update
+                            updateFrameInfo();
+                        }
+                    }
+
+                    if (Object.keys(model.skinningData?.animationClips ?? {}).length === 0 &&
+                        model.externalAnimationFiles?.length > 0) {
+                        statusDiv.textContent = `Loaded model; external animation required: ${model.externalAnimationFiles.join(', ')}`;
+                    }
+
+                    // Expose for external tooling / console export
+                    try {
+                        window.model = model;
+                    } catch (e) {
+                        // Silent fail
+                    }
+
+                    if (!model.externalAnimationFiles?.length || Object.keys(model.skinningData?.animationClips ?? {}).length > 0) {
+                        statusDiv.textContent = `Loaded: ${model.name || 'Unnamed Model'}`;
+                    }
+
+                    if (!model.meshes || model.meshes.length === 0) {
+                        throw new Error("No meshes found in the model.");
+                    }
+
+                    // Calculate total stats
+                    let totalVertices = 0;
+                    let totalFaces = 0;
+                    model.meshes.forEach(m => {
+                        totalVertices += m.vertices.length / 4;
+                        totalFaces += m.faces.length;
+                    });
+                    statsDiv.innerHTML = `Meshes: ${model.meshes.length}<br>Total Vertices: ${totalVertices}<br>Total Faces: ${totalFaces}<br>Materials: ${Object.keys(model.materials).length}`;
+
+                    // Process Geometry from ALL meshes, grouped per-material
+                    const materialVertexMap = {}; // name -> float array
+                    const materialSkinMap = {}; // name -> { joints: number[], weights: number[] }
+                    const lineVertices = [];
+                    const materials = model.materials;
+
+                    // Ensure at least a default material exists for rendering
+                    if (Object.keys(materials).length === 0) {
+                        materials['default'] = {
+                            name: 'default',
+                            diffuse: { x: 0.8, y: 0.8, z: 0.8 } // light gray
+                        };
+                    }
+
+                    // Calculate global bounding box
+                    let minX = Infinity, minY = Infinity, minZ = Infinity;
+                    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+
+                    model.meshes.forEach(mesh => {
+                        const bbox = calculateBoundingBox(mesh);
+                        minX = Math.min(minX, bbox.min.x);
+                        minY = Math.min(minY, bbox.min.y);
+                        minZ = Math.min(minZ, bbox.min.z);
+                        maxX = Math.max(maxX, bbox.max.x);
+                        maxY = Math.max(maxY, bbox.max.y);
+                        maxZ = Math.max(maxZ, bbox.max.z);
+                    });
+
+                    const centerX = (minX + maxX) / 2;
+                    const centerY = (minY + maxY) / 2;
+                    const centerZ = (minZ + maxZ) / 2;
+
+                    const sizeX = maxX - minX;
+                    const sizeY = maxY - minY;
+                    const sizeZ = maxZ - minZ;
+                    const maxDim = Math.max(sizeX, sizeY, sizeZ);
+
+                    // We do NOT modify vertex data for scaling/centering to preserve skinning bind pose.
+                    // Instead we adjust camera distance.
+                    const scaleFactor = 1.0;
+                    cameraDistance = maxDim * 1.5;
+
+                    // Center the model via translation in Model Matrix
+                    // We need to move the model so its center (centerX, centerY, centerZ) becomes (0,0,0)
+                    window.modelCentering = { x: -centerX, y: -centerY, z: -centerZ };
+
+                    const bumpMatName = 'mat_black_bump';
+
+                    for (const mesh of model.meshes) {
+                        // 如果是 FBX，我们已经应用了全局变换，所以不需要再做额外的局部变换
+                        // 但是，如果 OBJLoader 没有应用变换，这里可能会有问题吗？
+                        // OBJ 通常是单个大网格或者已经烘焙好的。
+                        // 问题在于：calculateBoundingBox 是基于原始顶点的。
+                        // 如果 FBXLoader 已经正确变换了顶点，那么 bbox 应该是正确的全局 bbox。
+                        // 然后我们减去 centerX/Y/Z 是为了将整个模型居中到世界原点。
+
+                        // 关键点：如果 FBXLoader 真的正确变换了顶点，那么 mesh.vertices 里的坐标应该是世界坐标（相对于 FBX 根）。
+                        // 多个 mesh 的坐标应该已经各就各位。
+                        // 减去 centerX 会把它们整体移动，保持相对位置不变。
+
+                        // 为什么用户说 "全部都坍缩到一起了"？
+                        // 这意味着所有 mesh 的顶点坐标看起来都是相对于 (0,0,0) 的局部坐标，而不是世界坐标。
+                        // 这说明 FBXLoader 的变换应用失败了，或者应用的是单位矩阵。
+
+                        // Process NURBS curves: if mesh has lines but no faces, render as polylines
+                        if (mesh.lines && mesh.lines.length > 0 && mesh.faces.length === 0) {
+                            // NURBS 线条：将其添加到 lineVertices 中
+                            for (const line of mesh.lines) {
+                                // 每条线是顶点索引的数组，我们需要将其转换为线段对
+                                for (let i = 0; i < line.length - 1; i++) {
+                                    const idx0 = line[i];
+                                    const idx1 = line[i + 1];
+
+                                    // 添加线段的两个端点（使用简化的顶点格式）
+                                    // pos(3) + normal(3) + tangent(4) + uv(2) + color(3) + bone(4) + weight(4) + bumpStrength(1) = 24 floats
+                                    const pushLineVert = (vIdx) => {
+                                        const vo = vIdx * 4;
+                                        lineVertices.push(mesh.vertices[vo], mesh.vertices[vo + 1], mesh.vertices[vo + 2]); // pos
+                                        lineVertices.push(0, 1, 0);              // normal (default up)
+                                        lineVertices.push(1, 0, 0, 1);           // tangent
+                                        lineVertices.push(0, 0);                 // uv
+                                        lineVertices.push(0.2, 0.5, 1.0);        // color (blue for NURBS)
+                                        lineVertices.push(0, 0, 0, 0);           // bone indices
+                                        lineVertices.push(0, 0, 0, 0);           // bone weights
+                                        lineVertices.push(0);                    // bump strength
+                                    };
+                                    pushLineVert(idx0);
+                                    pushLineVert(idx1);
+                                }
+                            }
+                            continue; // Skip face processing for NURBS-only meshes
+                        }
+
+                        for (const face of mesh.faces) {
+                            // if (face.material != 'character_anim:eyeBallM') {
+                            //     continue
+                            // }
+                            const matName = face.material || 'default';
+                            if (!materialVertexMap[matName]) materialVertexMap[matName] = [];
+                            let r = 0.8, g = 0.8, b = 0.8;
+                            let bumpStrength = 0.0;
+
+                            // Apply material color (including default material from FBX parser)
+                            if (materials[matName]) {
+                                const mat = materials[matName];
+                                // Textured diffuse/emissive materials use white vertex color so
+                                // a black FBX DiffuseColor cannot multiply the texture to black.
+                                if (mat.diffuseMap?.file || mat.emissiveMap?.file) {
+                                    r = 1.0;
+                                    g = 1.0;
+                                    b = 1.0;
+                                } else if (mat.diffuse) {
+                                    r = mat.diffuse.x;
+                                    g = mat.diffuse.y;
+                                    b = mat.diffuse.z;
+                                }
+                                if (matName === bumpMatName || mat.bumpMap || mat.normalMap) {
+                                    bumpStrength = 1.0;
+                                }
+                            }
+
+                            // Triangulate face
+                            const pushVertex = (arr, idx) => {
+                                const vIdx = face.vertexIndices[idx];
+                                const nIdx = face.normalIndices[idx];
+                                const tIdx = face.textureIndices[idx];
+                                const tanIdx = face.tangentIndices ? face.tangentIndices[idx] : -1;
+
+                                // 顶点为 Float32Array，每顶点 4 个 float（xyzw）
+                                const vo = vIdx * 4;
+                                arr.push(mesh.vertices[vo], mesh.vertices[vo + 1], mesh.vertices[vo + 2]);
+
+                                if (nIdx !== undefined && nIdx >= 0 && mesh.normals) {
+                                    const no = nIdx * 3;
+                                    arr.push(mesh.normals[no], mesh.normals[no + 1], mesh.normals[no + 2]);
+                                } else {
+                                    arr.push(0, 1, 0);
+                                }
+
+                                if (tanIdx !== undefined && tanIdx >= 0 && mesh.tangents) {
+                                    const to = tanIdx * 4;
+                                    arr.push(mesh.tangents[to], mesh.tangents[to + 1], mesh.tangents[to + 2], mesh.tangents[to + 3]);
+                                } else {
+                                    arr.push(1, 0, 0, 1);
+                                }
+
+                                // Combine material color and vertex color
+                                let vr = 1.0, vg = 1.0, vb = 1.0;
+
+                                const cIdx = face.colorIndices ? face.colorIndices[idx] : -1;
+                                if (cIdx !== undefined && cIdx >= 0 && mesh.colors) {
+                                    const co = cIdx * 3;
+                                    vr = mesh.colors[co];
+                                    vg = mesh.colors[co + 1];
+                                    vb = mesh.colors[co + 2];
+                                }
+                                arr.push(r * vr, g * vg, b * vb);
+
+                                if (tIdx !== undefined && tIdx >= 0 && mesh.textureCoordinates) {
+                                    const uo = tIdx * 2;
+                                    arr.push(mesh.textureCoordinates[uo], 1.0 - mesh.textureCoordinates[uo + 1]);
+                                } else {
+                                    arr.push(0, 0);
+                                }
+
+                                arr.push(bumpStrength);
+
+                                // Skinning: Indices (4 floats) + Weights (4 floats)
+                                let i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+                                let w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+
+                                // 蒙皮为扁平数组：jointOffsets[v]..jointOffsets[v+1] 是该顶点的影响区间
+                                if (mesh.skin && mesh.skin.jointOffsets && mesh.skin.jointIndices && mesh.skin.jointWeights) {
+                                    const off = mesh.skin.jointOffsets[vIdx];
+                                    const end = mesh.skin.jointOffsets[vIdx + 1];
+                                    if (end - off > 0) { i0 = mesh.skin.jointIndices[off]; w0 = mesh.skin.jointWeights[off]; }
+                                    if (end - off > 1) { i1 = mesh.skin.jointIndices[off + 1]; w1 = mesh.skin.jointWeights[off + 1]; }
+                                    if (end - off > 2) { i2 = mesh.skin.jointIndices[off + 2]; w2 = mesh.skin.jointWeights[off + 2]; }
+                                    if (end - off > 3) { i3 = mesh.skin.jointIndices[off + 3]; w3 = mesh.skin.jointWeights[off + 3]; }
+                                }
+                                arr.push(i0, i1, i2, i3, w0, w1, w2, w3);
+                            };
+
+                            if (face.vertexIndices.length < 3) continue;
+                            const triangles = [0, 1, 2];
+
+                            for (let i = 0; i < triangles.length; i += 3) {
+                                const idx0 = triangles[i];
+                                const idx1 = triangles[i + 1];
+                                const idx2 = triangles[i + 2];
+
+                                // Faces -> push into material-specific array
+                                pushVertex(materialVertexMap[matName], idx0);
+                                pushVertex(materialVertexMap[matName], idx1);
+                                pushVertex(materialVertexMap[matName], idx2);
+
+                                // Lines (Wireframe)
+                                pushVertex(lineVertices, idx0);
+                                pushVertex(lineVertices, idx1);
+                                pushVertex(lineVertices, idx1);
+                                pushVertex(lineVertices, idx2);
+                                pushVertex(lineVertices, idx2);
+                                pushVertex(lineVertices, idx0);
+                            }
+                        }
+                    }
+
+                    // Build skeleton geometry if skin data exists
+                    // We use skinningData.skeletonHierarchy to define the lines
+                    let skeletonLinesPos = [];
+                    let skeletonPointsPos = [];
+                    window.skeletonIndices = { lines: [], points: [] };
+
+                    if (model.skinningData && model.skinningData.skeletonHierarchy) {
+                        const hierarchy = model.skinningData.skeletonHierarchy;
+                        // Pre-calculate Bind Pose positions for initial state
+                        const bindPose = model.skinningData.bindPose;
+
+                        // Helper to get position from matrix (assuming index 12,13,14 are translation)
+                        const getPos = (m) => {
+                            // m can be Array or Float32Array or Matrix object with 'values'
+                            let arr = m;
+                            // Fix: Float32Array has .values() method, so check type
+                            if (m.values && typeof m.values !== 'function') arr = m.values;
+                            if (!arr || arr.length < 16) return [0, 0, 0];
+                            return [arr[12], arr[13], arr[14]];
+                        };
+
+                        // We need global bind pose positions for initial setup (though they will be overwritten by animation)
+                        // But wait, skinningData.bindPose is usually Local (relative to parent).
+                        // We need to compute Global Bind Pose to draw lines initially.
+
+                        const globalBindTransforms = new Array(hierarchy.length);
+                        for (let i = 0; i < hierarchy.length; i++) {
+                            const parent = hierarchy[i];
+                            // bindPose 为 Float32Array，每骨骼 16 个 float（行主序）
+                            let localMat = bindPose.subarray(i * 16, i * 16 + 16);
+
+                            if (parent >= 0) {
+                                globalBindTransforms[i] = mat4Multiply(localMat, globalBindTransforms[parent]);
+                            } else {
+                                globalBindTransforms[i] = localMat;
+                            }
+
+                            const pos = getPos(globalBindTransforms[i]);
+                            // Center/Scale logic is now handled by Model Matrix, so we use raw positions here?
+                            // Yes, raw positions.
+
+                            window.skeletonIndices.points.push(i);
+                            skeletonPointsPos.push(pos[0], pos[1], pos[2]);
+
+                            if (parent >= 0) {
+                                window.skeletonIndices.lines.push(i, parent);
+                                const pPos = getPos(globalBindTransforms[parent]);
+                                skeletonLinesPos.push(pos[0], pos[1], pos[2]);
+                                skeletonLinesPos.push(pPos[0], pPos[1], pPos[2]);
+                            }
+                        }
+
+                        // Create bone labels
+                        if (model.skinningData.boneNames) {
+                            createBoneLabels(model.skinningData.boneNames);
+                        }
+                    } else {
+                        // Old fallback (removed for clarity as we focus on skinning fix, usually FBX has skinningData)
+                    }
+
+                    // Upload skeleton buffers (position-only: 3 floats per-vertex)
+                    if (skeletonLinesPos.length > 0) {
+                        const skData = new Float32Array(skeletonLinesPos);
+                        if (skeletonLineBuffer) skeletonLineBuffer.destroy();
+                        skeletonLineBuffer = device.createBuffer({ label: 'Skeleton Lines', size: skData.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+                        device.queue.writeBuffer(skeletonLineBuffer, 0, skData);
+                        skeletonLineCount = skData.length / 3;
+                    } else {
+                        skeletonLineCount = 0;
+                    }
+
+                    if (skeletonPointsPos.length > 0) {
+                        const spData = new Float32Array(skeletonPointsPos);
+                        if (skeletonPointBuffer) skeletonPointBuffer.destroy();
+                        skeletonPointBuffer = device.createBuffer({ label: 'Skeleton Points', size: spData.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+                        device.queue.writeBuffer(skeletonPointBuffer, 0, spData);
+                        skeletonPointCount = spData.length / 3;
+                    } else {
+                        skeletonPointCount = 0;
+                    }
+
+                    // Expose counts and last joint positions for debugging in console
+                    try {
+                        window.skeletonLineCount = skeletonLineCount;
+                        window.skeletonPointCount = skeletonPointCount;
+                    } catch (e) { }
+
+
+                    // Create GPU buffers per material
+                    if (vertexBuffer) { vertexBuffer.destroy(); vertexBuffer = null; }
+                    materialBuffers = [];
+                    for (const name in materialVertexMap) {
+                        const arr = materialVertexMap[name];
+                        if (!arr || arr.length === 0) continue;
+                        const data = new Float32Array(arr);
+                        const buf = device.createBuffer({
+                            label: `Vertex Buffer ${name}`,
+                            size: data.byteLength,
+                            usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+                        });
+                        device.queue.writeBuffer(buf, 0, data);
+                        materialBuffers.push({ name, buffer: buf, count: arr.length / 24 });
+                    }
+
+                    const lineVertexData = new Float32Array(lineVertices);
+                    if (lineVertexBuffer) lineVertexBuffer.destroy();
+                    lineVertexBuffer = device.createBuffer({
+                        label: 'Line Vertex Buffer',
+                        size: lineVertexData.byteLength,
+                        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+                    });
+                    device.queue.writeBuffer(lineVertexBuffer, 0, lineVertexData);
+                    lineVertexCount = lineVertices.length / 24;
+
+                    // Load textures per material and create bind groups
+                    try {
+                        const baseUrl = url.substring(0, url.lastIndexOf('/') + 1);
+                        const defaultAlbedoTexture = createWhiteTexture();
+                        const defaultNormalTexture = neutralNormalTexture;
+
+                        // Create default specular texture (black = no specular)
+                        const createBlackTexture = () => {
+                            const tex = device.createTexture({
+                                size: [1, 1, 1],
+                                format: 'rgba8unorm',
+                                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                            });
+                            device.queue.writeTexture({ texture: tex }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
+                            return tex;
+                        };
+                        const defaultSpecularTexture = createBlackTexture();
+                        const defaultAOTexture = createWhiteTexture(); // white = no AO occlusion
+                        const defaultGlossTexture = createWhiteTexture(); // white = full gloss (shiny, Phong default)
+
+                        // PBR defaults: roughness=0.5 (mid-gray), metallic=0 (black)
+                        const createMidGrayTexture = () => {
+                            const tex = device.createTexture({
+                                size: [1, 1, 1],
+                                format: 'rgba8unorm',
+                                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                            });
+                            device.queue.writeTexture({ texture: tex }, new Uint8Array([128, 128, 128, 255]), { bytesPerRow: 4 }, [1, 1]);
+                            return tex;
+                        };
+                        const defaultRoughnessTexture = createMidGrayTexture();
+                        const defaultMetallicTexture = createBlackTexture(); // metallic=0 = dielectric
+                        sceneTextures.push(
+                            defaultAlbedoTexture, defaultSpecularTexture, defaultAOTexture,
+                            defaultGlossTexture, defaultRoughnessTexture, defaultMetallicTexture
+                        );
+
+                        const createMaterialUniformBuffer = (params) => {
+                            const buffer = device.createBuffer({
+                                size: uniformBufferSize,
+                                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                            });
+                            device.queue.writeBuffer(buffer, 0, new Uint8Array(uniformBufferSize));
+                            device.queue.writeBuffer(buffer, 144, params);
+                            materialUniformBuffers.push(buffer);
+                            return buffer;
+                        };
+
+                        const defaultMaterialBuffer = createMaterialUniformBuffer(
+                            new Float32Array([0.0, 0.5, 0.0, 0.0])
+                        );
+
+                        const defaultBindGroup = device.createBindGroup({
+                            layout: bindGroupLayout,
+                            entries: [
+                                { binding: 0, resource: { buffer: defaultMaterialBuffer } },
+                                { binding: 1, resource: defaultAlbedoTexture.createView() },
+                                { binding: 2, resource: sampler },
+                                { binding: 3, resource: defaultNormalTexture.createView() },
+                                { binding: 4, resource: { buffer: jointStorageBuffer } },
+                                { binding: 5, resource: defaultSpecularTexture.createView() },
+                                { binding: 6, resource: defaultAOTexture.createView() },
+                                { binding: 7, resource: defaultGlossTexture.createView() }
+                            ]
+                        });
+
+                        // Helper to load texture
+                        const loadTexture = async (textureMap, defaultTex) => {
+                            if (!textureMap?.file) return defaultTex;
+                            try {
+                                let blob;
+                                if (textureMap.embeddedContent instanceof Uint8Array) {
+                                    blob = new Blob([textureMap.embeddedContent]);
+                                } else if (typeof textureMap.embeddedContent === 'string') {
+                                    const binary = atob(textureMap.embeddedContent.replace(/^data:[^,]*,/, ''));
+                                    const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+                                    blob = new Blob([bytes]);
+                                } else {
+                                    const resp = await fetch(baseUrl + textureMap.file);
+                                    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+                                    blob = await resp.blob();
+                                }
+                                const img = await createImageBitmap(blob);
+                                const tex = device.createTexture({
+                                    size: [img.width, img.height, 1],
+                                    format: 'rgba8unorm',
+                                    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
+                                });
+                                device.queue.copyExternalImageToTexture({ source: img }, { texture: tex }, [img.width, img.height]);
+                                img.close();
+                                sceneTextures.push(tex);
+                                console.log(`Loaded texture: ${textureMap.file}`);
+                                return tex;
+                            } catch (e) {
+                                console.warn('Failed to load texture', textureMap.file, e);
+                                return defaultTex;
+                            }
+                        };
+
+                        materialBindGroups = {};
+                        for (const name in model.materials) {
+                            const mat = model.materials[name];
+
+                            // Detect PBR: has roughnessMap or metallicMap
+                            const isPBR = !!(mat?.roughnessMap || mat?.metallicMap || mat?.metalnessMap);
+                            // Baked/shaded exports commonly connect their only color texture to
+                            // EmissiveColor; render it unlit because lighting is already baked in.
+                            const isUnlitEmissive = !!mat?.emissiveMap?.file && !mat?.diffuseMap?.file;
+
+                            // Get texture file paths from material
+                            // For baked/shaded models, emissive map serves as the albedo
+                            let albedoMap = mat?.diffuseMap || mat?.emissiveMap;
+                            let normalMap = mat?.normalMap || mat?.bumpMap;
+                            let aoMap = mat?.aoMap;
+                            let glossMap, specularMap;
+
+                            if (isPBR) {
+                                // PBR: roughness → gloss slot, metallic → specular slot
+                                glossMap = mat?.roughnessMap;
+                                specularMap = mat?.metallicMap || mat?.metalnessMap;
+                            } else {
+                                // Phong: traditional mapping
+                                specularMap = mat?.specularMap;
+                                glossMap = mat?.specularExponentMap;
+                            }
+
+                            // Fallback: use filename heuristics from textures array
+                            if (mat?.textures && mat.textures.length > 0) {
+                                for (const tex of mat.textures) {
+                                    const fileName = tex.file.toLowerCase();
+                                    if (!albedoMap && (fileName.includes('albedo') || fileName.includes('diffuse') || fileName.includes('base_color') || fileName.includes('basecolor'))) {
+                                        albedoMap = tex;
+                                    } else if (!normalMap && (fileName.includes('normal') || fileName.includes('nrm') || fileName.includes('norm'))) {
+                                        normalMap = tex;
+                                    } else if (!specularMap && (fileName.includes('spec') || fileName.includes('specular') || fileName.includes('metallic') || fileName.includes('metalness'))) {
+                                        specularMap = tex;
+                                    } else if (!aoMap && (fileName.includes('_ao') || fileName.includes('ambient') || fileName.includes('occlusion'))) {
+                                        aoMap = tex;
+                                    } else if (!glossMap && (fileName.includes('gloss') || fileName.includes('rough') || fileName.includes('shininess'))) {
+                                        glossMap = tex;
+                                    }
+                                }
+                            }
+
+                            // Load all textures (use PBR-appropriate defaults when in PBR mode)
+                            const [albedoTex, normalTex, specularTex, aoTex, glossTex] = await Promise.all([
+                                loadTexture(albedoMap, defaultAlbedoTexture),
+                                loadTexture(normalMap, defaultNormalTexture),
+                                loadTexture(specularMap, isPBR ? defaultMetallicTexture : defaultSpecularTexture),
+                                loadTexture(aoMap, defaultAOTexture),
+                                loadTexture(glossMap, isPBR ? defaultRoughnessTexture : defaultGlossTexture)
+                            ]);
+
+                            const matParams = new Float32Array([
+                                isUnlitEmissive ? 2.0 : (isPBR ? 1.0 : 0.0),  // 0=Phong, 1=PBR, 2=unlit
+                                mat?.roughness ?? 0.5,  // roughness
+                                mat?.metallic ?? 0.0,   // metallic
+                                0.0
+                            ]);
+                            const materialUniformBuffer = createMaterialUniformBuffer(matParams);
+
+                            const bg = device.createBindGroup({
+                                layout: bindGroupLayout,
+                                entries: [
+                                    { binding: 0, resource: { buffer: materialUniformBuffer } },
+                                    { binding: 1, resource: albedoTex.createView() },
+                                    { binding: 2, resource: sampler },
+                                    { binding: 3, resource: normalTex.createView() },
+                                    { binding: 4, resource: { buffer: jointStorageBuffer } },
+                                    { binding: 5, resource: specularTex.createView() },
+                                    { binding: 6, resource: aoTex.createView() },
+                                    { binding: 7, resource: glossTex.createView() }
+                                ]
+                            });
+                            materialBindGroups[name] = bg;
+                        }
+
+                        // Ensure there's always a default entry
+                        materialBindGroups['default'] = defaultBindGroup;
+                    } catch (e) {
+                        console.warn("Failed to load material textures:", e);
+                        // Fallback: single default bind group with all textures
+                        const fallbackAlbedo = createWhiteTexture();
+                        const fallbackSpecular = device.createTexture({
+                            size: [1, 1, 1],
+                            format: 'rgba8unorm',
+                            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+                        });
+                        device.queue.writeTexture({ texture: fallbackSpecular }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
+                        const fallbackAO = createWhiteTexture();
+                        const fallbackGloss = createWhiteTexture();
+                        sceneTextures.push(fallbackAlbedo, fallbackSpecular, fallbackAO, fallbackGloss);
+                        const fallbackMaterialBuffer = device.createBuffer({
+                            size: uniformBufferSize,
+                            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                        });
+                        device.queue.writeBuffer(fallbackMaterialBuffer, 144, new Float32Array([0.0, 0.5, 0.0, 0.0]));
+                        materialUniformBuffers.push(fallbackMaterialBuffer);
+
+                        const fb = device.createBindGroup({
+                            layout: bindGroupLayout,
+                            entries: [
+                                { binding: 0, resource: { buffer: fallbackMaterialBuffer } },
+                                { binding: 1, resource: fallbackAlbedo.createView() },
+                                { binding: 2, resource: sampler },
+                                { binding: 3, resource: neutralNormalTexture.createView() },
+                                { binding: 4, resource: { buffer: jointStorageBuffer } },
+                                { binding: 5, resource: fallbackSpecular.createView() },
+                                { binding: 6, resource: fallbackAO.createView() },
+                                { binding: 7, resource: fallbackGloss.createView() }
+                            ]
+                        });
+                        materialBindGroups = { 'default': fb };
+                    }
+
+                } catch (e) {
+                    statusDiv.textContent = `Error: ${e.message}`;
+                    console.error(e);
+                } finally {
+                    sceneLoading = false;
+                    loadBtn.disabled = false;
+                }
+            }
+
+            loadBtn.addEventListener('click', () => {
+                loadScene(modelSelect.value);
+            });
+
+            const sampler = device.createSampler({
+                magFilter: 'linear',
+                minFilter: 'linear',
+                mipmapFilter: 'linear',
+                addressModeU: 'repeat',
+                addressModeV: 'repeat',
+                maxAnisotropy: 16,
+            });
+
+            // Uniform Buffer for Matrix & Light & Material Params
+            // MVP(64) + Model(64) + Light(16) + MaterialParams(16) = 160 bytes
+            const uniformBufferSize = 160;
+            const uniformBuffer = device.createBuffer({
+                size: uniformBufferSize,
+                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            });
+
+            // Initial Light Direction (World Space)
+            const initialLightDir = new Float32Array([1.0, 1.0, 1.0, 0.0]); // w=0 for direction
+            const len = Math.sqrt(initialLightDir[0] ** 2 + initialLightDir[1] ** 2 + initialLightDir[2] ** 2);
+            initialLightDir[0] /= len; initialLightDir[1] /= len; initialLightDir[2] /= len;
+            device.queue.writeBuffer(uniformBuffer, 128, initialLightDir);
+            
+            // Default material params: Phong (0), roughness=0.5, metallic=0, unused
+            const defaultMaterialParams = new Float32Array([0.0, 0.5, 0.0, 0.0]);
+            device.queue.writeBuffer(uniformBuffer, 144, defaultMaterialParams);
+
+            // Joint Storage Buffer (Max 256 joints)
+            const maxJoints = 256;
+            const jointBufferSize = maxJoints * 16 * 4;
+            jointStorageBuffer = device.createBuffer({
+                label: 'Joint Storage Buffer',
+                size: jointBufferSize,
+                usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+            });
+            // Init with identity matrices
+            {
+                const arr = new Float32Array(maxJoints * 16);
+                for (let i = 0; i < maxJoints; i++) {
+                    const off = i * 16;
+                    arr[off + 0] = 1; arr[off + 5] = 1; arr[off + 10] = 1; arr[off + 15] = 1;
+                }
+                device.queue.writeBuffer(jointStorageBuffer, 0, arr);
+            }
+
+            // Shader
+            const shaderModule = device.createShaderModule({
+                label: 'Basic Shader',
+                code: `
+                    struct Uniforms {
+                        modelViewProjectionMatrix : mat4x4<f32>,
+                        viewModelMatrix : mat4x4<f32>,
+                        lightDir : vec4<f32>,
+                        materialParams : vec4<f32>,  // x=type(0=Phong,1=PBR), y=roughness, z=metallic, w=unused
+                    }
+                    struct Skinning {
+                        joints : array<mat4x4<f32>>,
+                    }
+
+                    @binding(0) @group(0) var<uniform> uniforms : Uniforms;
+                    @binding(1) @group(0) var t_albedo : texture_2d<f32>;
+                    @binding(2) @group(0) var s_albedo : sampler;
+                    @binding(3) @group(0) var t_normal : texture_2d<f32>;
+                    @binding(4) @group(0) var<storage, read> jointMatrices : Skinning;
+                    @binding(5) @group(0) var t_specular : texture_2d<f32>;
+                    @binding(6) @group(0) var t_ao : texture_2d<f32>;
+                    @binding(7) @group(0) var t_gloss : texture_2d<f32>;
+
+                    struct VertexOutput {
+                        @builtin(position) Position : vec4<f32>,
+                        @location(0) normal : vec3<f32>,
+                        @location(1) tangent : vec4<f32>,
+                        @location(2) color : vec3<f32>,
+                        @location(3) uv : vec2<f32>,
+                        @location(4) bumpStrength : f32,
+                    }
+
+                    fn inverseTranspose3x3(matrix : mat3x3<f32>) -> mat3x3<f32> {
+                        let cofactor0 = cross(matrix[1], matrix[2]);
+                        let cofactor1 = cross(matrix[2], matrix[0]);
+                        let cofactor2 = cross(matrix[0], matrix[1]);
+                        let determinant = dot(matrix[0], cofactor0);
+
+                        if (abs(determinant) < 1e-8) {
+                            return matrix;
+                        }
+
+                        let inverseDeterminant = 1.0 / determinant;
+                        return mat3x3<f32>(
+                            cofactor0 * inverseDeterminant,
+                            cofactor1 * inverseDeterminant,
+                            cofactor2 * inverseDeterminant
+                        );
+                    }
+
+                    @vertex
+                    fn vs_main(
+                        @location(0) position : vec3<f32>,
+                        @location(1) normal : vec3<f32>,
+                        @location(2) tangent : vec4<f32>,
+                        @location(3) color : vec3<f32>,
+                        @location(4) uv : vec2<f32>,
+                        @location(5) bumpStrength : f32,
+                        @location(6) jointIndices : vec4<f32>,
+                        @location(7) jointWeights : vec4<f32>
+                    ) -> VertexOutput {
+                        var output : VertexOutput;
+                        
+                        var pos = vec4<f32>(position, 1.0);
+                        var nrm = normal;
+                        var tan = tangent.xyz;
+                        
+                        let totalWeight = jointWeights.x + jointWeights.y + jointWeights.z + jointWeights.w;
+                        if (totalWeight > 0.001) {
+                            let i0 = u32(jointIndices.x);
+                            let i1 = u32(jointIndices.y);
+                            let i2 = u32(jointIndices.z);
+                            let i3 = u32(jointIndices.w);
+                            
+                            var skinMat = jointMatrices.joints[i0] * jointWeights.x +
+                                          jointMatrices.joints[i1] * jointWeights.y +
+                                          jointMatrices.joints[i2] * jointWeights.z +
+                                          jointMatrices.joints[i3] * jointWeights.w;
+
+                            pos = skinMat * pos;
+                            let normalMat = inverseTranspose3x3(mat3x3<f32>(
+                                skinMat[0].xyz,
+                                skinMat[1].xyz,
+                                skinMat[2].xyz
+                            ));
+                            nrm = normalMat * normal;
+                            tan = normalMat * tangent.xyz;
+                        }
+
+                        output.Position = uniforms.modelViewProjectionMatrix * pos;
+                        // Transform skinned normal to view space (so lighting is relative to camera)
+                        output.normal = (uniforms.viewModelMatrix * vec4<f32>(nrm, 0.0)).xyz;
+                        // Transform skinned tangent to view space
+                        output.tangent = vec4<f32>((uniforms.viewModelMatrix * vec4<f32>(tan, 0.0)).xyz, tangent.w);
+                        output.color = color;
+                        output.uv = uv;
+                        output.bumpStrength = bumpStrength;
+                        return output;
+                    }
+
+                    @fragment
+                    fn fs_main(
+                        @location(0) normal : vec3<f32>, 
+                        @location(1) tangent : vec4<f32>,
+                        @location(2) color : vec3<f32>,
+                        @location(3) uv : vec2<f32>,
+                        @location(4) bumpStrength : f32
+                    ) -> @location(0) vec4<f32> {
+                        var N = normalize(normal);
+                        
+                        // Sample albedo (diffuse)
+                        let albedo = textureSample(t_albedo, s_albedo, uv).rgb;
+                        
+                        // Sample specular map
+                        let specularMap = textureSample(t_specular, s_albedo, uv).rgb;
+                        let specularIntensity = (specularMap.r + specularMap.g + specularMap.b) / 3.0;
+                        
+                        // Sample AO map
+                        let aoMap = textureSample(t_ao, s_albedo, uv).r;
+                        
+                        // Sample gloss map (controls shininess)
+                        let glossMap = textureSample(t_gloss, s_albedo, uv).r;
+
+                        // Sample normal/bump map (may be neutral texture)
+                        let mapValue = textureSample(t_normal, s_albedo, uv);
+                        let height = mapValue.r;
+                        let dHdx = dpdx(height);
+                        let dHdy = dpdy(height);
+                        let dSTdx = dpdx(uv);
+                        let dSTdy = dpdy(uv);
+
+                        // Apply bump/normal map - always try if we have valid tangent
+                        let hasTangent = length(tangent.xyz) > 0.001;
+                        if (hasTangent) {
+                            // Heuristic: if mostly blue, treat as normal map
+                            if (mapValue.b > 0.6 && abs(mapValue.r - 0.5) < 0.4 && abs(mapValue.g - 0.5) < 0.4) {
+                                var T = normalize(tangent.xyz);
+                                var B = normalize(cross(N, T) * tangent.w);
+                                let TBN = mat3x3<f32>(T, B, N);
+                                let normalMap = mapValue.rgb * 2.0 - 1.0;
+                                N = normalize(TBN * normalMap);
+                            } else if (bumpStrength > 0.0) {
+                                // Bump Map (Height Map)
+                                var T = normalize(tangent.xyz);
+                                var B = normalize(cross(N, T) * tangent.w);
+                                let scale = 2.0;
+                                let det = dSTdx.x * dSTdy.y - dSTdx.y * dSTdy.x;
+                                if (abs(det) > 1e-15) {
+                                    let dHdu = (dSTdy.y * dHdx - dSTdx.y * dHdy) / det;
+                                    let dHdv = (dSTdx.x * dHdy - dSTdy.x * dHdx) / det;
+                                    let surfGrad = dHdu * T - dHdv * B;
+                                    N = normalize(N - surfGrad * scale);
+                                }
+                            }
+                        }
+
+                        // Lighting calculation
+                        let lightDir = vec3<f32>(0.0, 0.0, 1.0);
+                        let viewDir = vec3<f32>(0.0, 0.0, 1.0);
+                        let halfVec = normalize(lightDir + viewDir);
+                        
+                        var finalColor : vec3<f32>;
+                        let matType = uniforms.materialParams.x;
+                        
+                        if (matType > 1.5) {
+                            // === Unlit / baked shading ===
+                            finalColor = albedo * color;
+                        } else if (matType > 0.5) {
+                            // === PBR (Metallic-Roughness Cook-Torrance) ===
+                            // In PBR mode: t_gloss holds roughness, t_specular holds metallic
+                            let roughness = glossMap;
+                            let metallic = (specularMap.r + specularMap.g + specularMap.b) / 3.0;
+                            
+                            let NdotL = max(dot(N, lightDir), 0.0);
+                            let NdotV = max(dot(N, viewDir), 0.001);
+                            let NdotH = max(dot(N, halfVec), 0.0);
+                            let LdotH = max(dot(lightDir, halfVec), 0.0);
+                            
+                            // GGX Distribution
+                            let alpha = roughness * roughness;
+                            let alpha2 = alpha * alpha;
+                            let denom = NdotH * NdotH * (alpha2 - 1.0) + 1.0;
+                            let D = alpha2 / (3.14159265 * denom * denom);
+                            
+                            // Schlick-GGX Geometry
+                            let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+                            let G1v = NdotV / (NdotV * (1.0 - k) + k);
+                            let G1l = NdotL / (NdotL * (1.0 - k) + k);
+                            let G = G1v * G1l;
+                            
+                            // Fresnel (Schlick)
+                            let metallic3 = vec3<f32>(metallic);
+                            let F0 = mix(vec3<f32>(0.04), albedo * color, metallic3);
+                            let F = F0 + (vec3<f32>(1.0) - F0) * pow(1.0 - LdotH, 5.0);
+                            
+                            // Cook-Torrance specular BRDF
+                            let spec = (D * G * F) / max(4.0 * NdotL * NdotV, 0.001);
+                            
+                            // Energy-conserving diffuse (omit π normalization for single-light compatibility)
+                            let kD = (vec3<f32>(1.0) - F) * (1.0 - metallic);
+                            
+                            // Single directional light intensity compensation
+                            let lightIntensity = 3.0;
+                            let ambient = 0.1 * aoMap;
+                            finalColor = (kD * albedo * color + spec) * NdotL * lightIntensity + albedo * color * ambient;
+                        } else {
+                            // === Blinn-Phong (legacy) ===
+                            let shininess = 8.0 + glossMap * 120.0;
+                            let spec = pow(max(dot(N, halfVec), 0.0), shininess) * specularIntensity;
+                            let diffuse = max(dot(N, lightDir), 0.0);
+                            let ambient = 0.3 * aoMap;
+                            finalColor = color * albedo * (diffuse + ambient) + vec3<f32>(spec);
+                        }
+
+                        return vec4<f32>(finalColor, 1.0);
+                    }
+                `
+            });
+
+            // Explicit Bind Group Layout
+            const bindGroupLayout = device.createBindGroupLayout({
+                label: 'Main Bind Group Layout',
+                entries: [
+                    {
+                        binding: 0,
+                        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+                        buffer: { type: 'uniform' }
+                    },
+                    {
+                        binding: 1,
+                        visibility: GPUShaderStage.FRAGMENT,
+                        texture: { sampleType: 'float' }
+                    },
+                    {
+                        binding: 2,
+                        visibility: GPUShaderStage.FRAGMENT,
+                        sampler: { type: 'filtering' }
+                    },
+                    {
+                        binding: 3,
+                        visibility: GPUShaderStage.FRAGMENT,
+                        texture: { sampleType: 'float' }
+                    },
+                    {
+                        binding: 4,
+                        visibility: GPUShaderStage.VERTEX,
+                        buffer: { type: 'read-only-storage' }
+                    },
+                    {
+                        binding: 5,
+                        visibility: GPUShaderStage.FRAGMENT,
+                        texture: { sampleType: 'float' }
+                    },
+                    {
+                        binding: 6,
+                        visibility: GPUShaderStage.FRAGMENT,
+                        texture: { sampleType: 'float' }
+                    },
+                    {
+                        binding: 7,
+                        visibility: GPUShaderStage.FRAGMENT,
+                        texture: { sampleType: 'float' }
+                    }
+                ]
+            });
+
+            const pipelineLayout = device.createPipelineLayout({
+                label: 'Main Pipeline Layout',
+                bindGroupLayouts: [bindGroupLayout]
+            });
+
+            // Pipeline Creation Helper
+            function createPipeline(topology, cullMode = 'back') {
+                // For debugging NURBS: temporarily disable backface culling
+                const debugNoCull = cullMode === 'back'; // Change to 'none' for testing
+                return device.createRenderPipeline({
+                    label: `Render Pipeline ${topology}`,
+                    layout: pipelineLayout,
+                    vertex: {
+                        module: shaderModule,
+                        entryPoint: 'vs_main',
+                        buffers: [{
+                            arrayStride: 24 * 4, // 16 + 8 floats (Pos, Norm, Tan, Col, UV, Bump, Joints, Weights)
+                            attributes: [
+                                { shaderLocation: 0, offset: 0, format: 'float32x3' }, // position
+                                { shaderLocation: 1, offset: 3 * 4, format: 'float32x3' }, // normal
+                                { shaderLocation: 2, offset: 6 * 4, format: 'float32x4' }, // tangent
+                                { shaderLocation: 3, offset: 10 * 4, format: 'float32x3' }, // color
+                                { shaderLocation: 4, offset: 13 * 4, format: 'float32x2' }, // uv
+                                { shaderLocation: 5, offset: 15 * 4, format: 'float32' }, // bumpStrength
+                                { shaderLocation: 6, offset: 16 * 4, format: 'float32x4' }, // jointIndices
+                                { shaderLocation: 7, offset: 20 * 4, format: 'float32x4' }  // jointWeights
+                            ]
+                        }]
+                    },
+                    fragment: {
+                        module: shaderModule,
+                        entryPoint: 'fs_main',
+                        targets: [{ format: presentationFormat }],
+                    },
+                    primitive: {
+                        topology: topology,
+                        cullMode: cullMode,
+                    },
+                    multisample: {
+                        count: sampleCount,
+                    },
+                    depthStencil: {
+                        depthWriteEnabled: true,
+                        depthCompare: 'less',
+                        format: 'depth24plus',
+                    }
+                });
+            }
+
+            const pipelineFaces = createPipeline('triangle-list', 'back');
+            const pipelineLines = createPipeline('line-list', 'none');
+            const pipelinePoints = createPipeline('point-list', 'none');
+            // Create a simple skeleton shader and pipelines that accept only position (vec3)
+            const shaderModuleSkeleton = device.createShaderModule({
+                label: 'Skeleton Shader',
+                code: `
+                    struct Uniforms {
+                        modelViewProjectionMatrix : mat4x4<f32>,
+                        modelMatrix : mat4x4<f32>,
+                    }
+                    @binding(0) @group(0) var<uniform> uniforms : Uniforms;
+
+                    struct VertexOut {
+                        @builtin(position) Position : vec4<f32>,
+                    }
+
+                    @vertex
+                    fn vs_main(@location(0) position : vec3<f32>) -> VertexOut {
+                        var out : VertexOut;
+                        out.Position = uniforms.modelViewProjectionMatrix * vec4<f32>(position, 1.0);
+                        return out;
+                    }
+
+                    @fragment
+                    fn fs_lines() -> @location(0) vec4<f32> {
+                        return vec4<f32>(1.0, 1.0, 0.0, 1.0); // yellow for bones
+                    }
+
+                    @fragment
+                    fn fs_points() -> @location(0) vec4<f32> {
+                        return vec4<f32>(1.0, 0.0, 0.0, 1.0); // red for joints
+                    }
+                `
+            });
+
+            function createSkeletonPipeline(topology, entryPoint) {
+                return device.createRenderPipeline({
+                    label: `Skeleton ${topology}`,
+                    layout: pipelineLayout,
+                    vertex: {
+                        module: shaderModuleSkeleton,
+                        entryPoint: 'vs_main',
+                        buffers: [{ arrayStride: 3 * 4, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }] }]
+                    },
+                    fragment: {
+                        module: shaderModuleSkeleton,
+                        entryPoint: entryPoint,
+                        targets: [{ format: presentationFormat }],
+                    },
+                    primitive: { topology: topology, cullMode: 'none' },
+                    multisample: { count: sampleCount },
+                    depthStencil: { depthWriteEnabled: false, depthCompare: 'always', format: 'depth24plus' }
+                });
+            }
+
+            const pipelineSkeletonLines = createSkeletonPipeline('line-list', 'fs_lines');
+            const pipelineSkeletonPoints = createSkeletonPipeline('point-list', 'fs_points');
+
+            let depthTexture;
+            let msaaColorTexture;
+
+            function resize() {
+                canvas.width = window.innerWidth;
+                canvas.height = window.innerHeight;
+
+                // Recreate depth texture
+                if (depthTexture) depthTexture.destroy();
+                depthTexture = device.createTexture({
+                    size: [canvas.width, canvas.height],
+                    sampleCount: sampleCount,
+                    format: 'depth24plus',
+                    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+                });
+
+                // Recreate MSAA color texture
+                if (msaaColorTexture) msaaColorTexture.destroy();
+                msaaColorTexture = device.createTexture({
+                    size: [canvas.width, canvas.height],
+                    sampleCount: sampleCount,
+                    format: presentationFormat,
+                    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+                });
+            }
+            window.addEventListener('resize', resize);
+            resize(); // Initial resize
+
+            // Create default textures for bind group
+            const defaultSpecTex = device.createTexture({
+                size: [1, 1, 1],
+                format: 'rgba8unorm',
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+            });
+            device.queue.writeTexture({ texture: defaultSpecTex }, new Uint8Array([0, 0, 0, 255]), { bytesPerRow: 4 }, [1, 1]);
+
+            const defaultAOTex = device.createTexture({
+                size: [1, 1, 1],
+                format: 'rgba8unorm',
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+            });
+            device.queue.writeTexture({ texture: defaultAOTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1]);
+
+            const defaultGlossTex = device.createTexture({
+                size: [1, 1, 1],
+                format: 'rgba8unorm',
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+            });
+            device.queue.writeTexture({ texture: defaultGlossTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1]);
+
+            // Create Bind Group using explicit layout
+            const bindGroup = device.createBindGroup({
+                layout: bindGroupLayout,
+                entries: [
+                    { binding: 0, resource: { buffer: uniformBuffer } },
+                    { binding: 1, resource: albedoTexture.createView() },
+                    { binding: 2, resource: sampler },
+                    { binding: 3, resource: neutralNormalTexture.createView() },
+                    { binding: 4, resource: { buffer: jointStorageBuffer } },
+                    { binding: 5, resource: defaultSpecTex.createView() },
+                    { binding: 6, resource: defaultAOTex.createView() },
+                    { binding: 7, resource: defaultGlossTex.createView() }
+                ]
+            });
+
+            // Re-create bind group when texture changes
+            function updateBindGroup() {
+                return device.createBindGroup({
+                    layout: bindGroupLayout,
+                    entries: [
+                        { binding: 0, resource: { buffer: uniformBuffer } },
+                        { binding: 1, resource: albedoTexture.createView() },
+                        { binding: 2, resource: sampler },
+                        { binding: 3, resource: neutralNormalTexture.createView() },
+                        { binding: 4, resource: { buffer: jointStorageBuffer } },
+                        { binding: 5, resource: defaultSpecTex.createView() },
+                        { binding: 6, resource: defaultAOTex.createView() },
+                        { binding: 7, resource: defaultGlossTex.createView() }
+                    ]
+                });
+            }
+
+            // Initial load (after GPU resources and bind group layout are ready)
+            await loadScene(modelSelect.value);
+
+            // Matrix Math Helpers
+            function mat4Perspective(fov, aspect, near, far) {
+                const f = 1.0 / Math.tan(fov / 2);
+                const rangeInv = 1 / (near - far);
+                return [
+                    f / aspect, 0, 0, 0,
+                    0, f, 0, 0,
+                    0, 0, (near + far) * rangeInv, -1,
+                    0, 0, near * far * rangeInv * 2, 0
+                ];
+            }
+
+            function mat4Multiply(a, b) {
+                const out = new Float32Array(16);
+                for (let i = 0; i < 4; i++) {
+                    for (let j = 0; j < 4; j++) {
+                        let sum = 0;
+                        for (let k = 0; k < 4; k++) {
+                            sum += a[i * 4 + k] * b[k * 4 + j];
+                        }
+                        out[i * 4 + j] = sum;
+                    }
+                }
+                return out;
+            }
+
+            function sampleAnimationMatrix(track, time, duration) {
+                if (!track || track.times.length === 0) return null;
+                if (track.times.length === 1) return track.values[0];
+
+                let sampleTime = duration > 0 ? ((time % duration) + duration) % duration : time;
+                let previous = track.times.length - 1;
+                let next = 0;
+                let previousTime = track.times[previous] - duration;
+                let nextTime = track.times[next];
+
+                for (let i = 0; i < track.times.length - 1; i++) {
+                    if (sampleTime >= track.times[i] && sampleTime <= track.times[i + 1]) {
+                        previous = i;
+                        next = i + 1;
+                        previousTime = track.times[previous];
+                        nextTime = track.times[next];
+                        break;
+                    }
+                }
+
+                if (sampleTime > track.times[track.times.length - 1]) {
+                    previous = track.times.length - 1;
+                    next = 0;
+                    previousTime = track.times[previous];
+                    nextTime = track.times[next] + duration;
+                } else if (sampleTime < track.times[0]) {
+                    sampleTime += duration;
+                    previousTime = track.times[previous];
+                    nextTime = track.times[next] + duration;
+                }
+
+                const span = nextTime - previousTime;
+                const amount = span > 0 ? (sampleTime - previousTime) / span : 0;
+                const a = track.values[previous];
+                const b = track.values[next];
+                const result = new Float32Array(16);
+                for (let i = 0; i < 16; i++) result[i] = a[i] + (b[i] - a[i]) * amount;
+                return result;
+            }
+
+            function validateSkinningData(skinningData) {
+                if (!skinningData) return;
+                const hierarchy = skinningData.skeletonHierarchy;
+                const bindPose = skinningData.bindPose;
+                const inverseBindPose = skinningData.inverseBindPose;
+                if (bindPose.length !== hierarchy.length * 16 || inverseBindPose.length !== hierarchy.length * 16) {
+                    throw new Error('Skinning arrays have inconsistent bone counts.');
+                }
+
+                const globalBind = [];
+                const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+                for (let i = 0; i < hierarchy.length; i++) {
+                    const parent = hierarchy[i];
+                    if (parent >= i) throw new Error(`Bone ${i} does not follow its parent ${parent}.`);
+                    const local = bindPose.subarray(i * 16, i * 16 + 16);
+                    globalBind[i] = parent >= 0
+                        ? mat4Multiply(local, globalBind[parent])
+                        : local;
+                    const closure = mat4Multiply(inverseBindPose.subarray(i * 16, i * 16 + 16), globalBind[i]);
+                    const error = Math.max(...closure.map((value, index) => Math.abs(value - identity[index])));
+                    if (!Number.isFinite(error) || error > 2e-4) {
+                        throw new Error(`Invalid bind pose at bone ${i}; closure error ${error}.`);
+                    }
+                }
+            }
+
+            function mat4RotateY(m, angle) {
+                const c = Math.cos(angle);
+                const s = Math.sin(angle);
+                const mv0 = m[0], mv4 = m[4], mv8 = m[8];
+                const mv2 = m[2], mv6 = m[6], mv10 = m[10];
+
+                const out = new Float32Array(m);
+                out[0] = c * mv0 + s * mv2;
+                out[4] = c * mv4 + s * mv6;
+                out[8] = c * mv8 + s * mv10;
+
+                out[2] = c * mv2 - s * mv0;
+                out[6] = c * mv6 - s * mv4;
+                out[10] = c * mv10 - s * mv8;
+                return out;
+            }
+
+            function mat4Translation(x, y, z) {
+                return [
+                    1, 0, 0, 0,
+                    0, 1, 0, 0,
+                    0, 0, 1, 0,
+                    x, y, z, 1
+                ];
+            }
+
+            function mat4RotateX(m, angle) {
+                const c = Math.cos(angle);
+                const s = Math.sin(angle);
+                const mv1 = m[1], mv5 = m[5], mv9 = m[9];
+                const mv2 = m[2], mv6 = m[6], mv10 = m[10];
+
+                const out = new Float32Array(m);
+                out[1] = c * mv1 - s * mv2;
+                out[5] = c * mv5 - s * mv6;
+                out[9] = c * mv9 - s * mv10;
+
+                out[2] = c * mv2 + s * mv1;
+                out[6] = c * mv6 + s * mv5;
+                out[10] = c * mv10 + s * mv9;
+                return out;
+            }
+
+            let rotation = { x: 0, y: 0 };
+            let isDragging = false;
+            let lastMouse = { x: 0, y: 0 };
+
+            canvas.addEventListener('mousedown', (e) => {
+                isDragging = true;
+                lastMouse.x = e.clientX;
+                lastMouse.y = e.clientY;
+            });
+
+            window.addEventListener('mousemove', (e) => {
+                if (!isDragging) return;
+                const dx = e.clientX - lastMouse.x;
+                const dy = e.clientY - lastMouse.y;
+                lastMouse.x = e.clientX;
+                lastMouse.y = e.clientY;
+
+                rotation.y += dx * 0.01;
+                rotation.x += dy * 0.01;
+            });
+
+            window.addEventListener('mouseup', () => {
+                isDragging = false;
+            });
+
+            canvas.addEventListener('wheel', (e) => {
+                e.preventDefault();
+                cameraDistance += e.deltaY * 0.005;
+                cameraDistance = Math.max(0.1, cameraDistance);
+            });
+
+            // Render Loop
+            function frame() {
+                if (sceneLoading) {
+                    requestAnimationFrame(frame);
+                    return;
+                }
+
+                // Animation time update (only when playing)
+                if (animationState.isPlaying && animationState.clip && currentModel && currentModel.skinningData) {
+                    const now = performance.now() / 1000;
+                    if (!animationState.lastTime) animationState.lastTime = now;
+                    const dt = now - animationState.lastTime;
+                    animationState.lastTime = now;
+
+                    // Update current time and handle looping
+                    animationState.currentTime += dt;
+                    // Clamp to [0, duration) range
+                    while (animationState.currentTime >= animationState.duration) {
+                        animationState.currentTime -= animationState.duration;
+                    }
+                    while (animationState.currentTime < 0) {
+                        animationState.currentTime += animationState.duration;
+                    }
+
+                    const progress = document.getElementById('animProgress');
+                    const timeLabel = document.getElementById('animTime');
+                    if (progress) progress.value = (animationState.currentTime / animationState.duration) * 100;
+                    if (timeLabel) timeLabel.textContent = animationState.currentTime.toFixed(2) + "s";
+
+                    // Update frame info during playback
+                    if (window.updateFrameInfo) window.updateFrameInfo();
+                } else {
+                    animationState.lastTime = performance.now() / 1000;
+                }
+
+                // Bone matrix update (always execute when we have animation data)
+                if (animationState.clip && currentModel && currentModel.skinningData) {
+                    const boneMatrices = new Float32Array(maxJoints * 16);
+                    for (let i = 0; i < boneMatrices.length; i++) boneMatrices[i] = (i % 16 === 0 || i % 16 === 5 || i % 16 === 10 || i % 16 === 15) ? 1 : 0;
+
+                    if (currentModel.skinningData && currentModel.skinningData.skeletonHierarchy) {
+                        const count = currentModel.skinningData.skeletonHierarchy.length;
+                        const hierarchy = currentModel.skinningData.skeletonHierarchy;
+                        const bindPose = currentModel.skinningData.bindPose;
+                        const inverseBindPose = currentModel.skinningData.inverseBindPose;
+                        const globalTransforms = new Array(count);
+
+                        const getArr = (m) => {
+                            if (!m) return null;
+                            if (m.length >= 16) return m;
+                            if (m.elements) return m.elements;
+                            if (m.values && typeof m.values !== 'function') return m.values;
+                            return null;
+                        };
+
+                        for (let i = 0; i < count; i++) {
+                            let localMat = getArr(bindPose.subarray(i * 16, i * 16 + 16));
+                            const track = animationState.tracks?.get(i);
+                            localMat = sampleAnimationMatrix(
+                                track,
+                                animationState.currentTime,
+                                animationState.duration
+                            ) || localMat;
+
+                            if (!localMat) {
+                                localMat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+                            }
+
+                            let globalMat;
+                            const parent = hierarchy[i];
+                            const parentGlobal = (parent >= 0) ? globalTransforms[parent] : null;
+
+                            if (parent >= 0 && parentGlobal) {
+                                // Local * Parent
+                                globalMat = mat4Multiply(localMat, parentGlobal);
+                            } else {
+                                globalMat = localMat;
+                            }
+                            globalTransforms[i] = globalMat;
+
+                            const invBind = getArr(inverseBindPose.subarray(i * 16, i * 16 + 16));
+                            if (invBind) {
+                                // Skin Transform: InverseBind * GlobalWorld
+                                const skinMat = mat4Multiply(invBind, globalMat);
+                                for (let m = 0; m < 16; m++) boneMatrices[i * 16 + m] = skinMat[m];
+                            } else {
+                                for (let m = 0; m < 16; m++) boneMatrices[i * 16 + m] = globalMat[m];
+                            }
+                        }
+                        device.queue.writeBuffer(jointStorageBuffer, 0, boneMatrices);
+
+                        // Update Skeleton Debug Buffers
+                        if (window.skeletonIndices && window.skeletonIndices.lines.length > 0 && skeletonLineBuffer) {
+                            const lineIndices = window.skeletonIndices.lines;
+                            const linesData = new Float32Array(lineIndices.length * 3);
+                            for (let k = 0; k < lineIndices.length; k++) {
+                                const jointIdx = lineIndices[k];
+                                const mat = globalTransforms[jointIdx]; // Array(16)
+                                // Extract translation
+                                linesData[k * 3 + 0] = mat[12];
+                                linesData[k * 3 + 1] = mat[13];
+                                linesData[k * 3 + 2] = mat[14];
+                            }
+                            device.queue.writeBuffer(skeletonLineBuffer, 0, linesData);
+                        }
+                        if (window.skeletonIndices && window.skeletonIndices.points.length > 0 && skeletonPointBuffer) {
+                            const ptIndices = window.skeletonIndices.points;
+                            const ptsData = new Float32Array(ptIndices.length * 3);
+                            for (let k = 0; k < ptIndices.length; k++) {
+                                const jointIdx = ptIndices[k];
+                                const mat = globalTransforms[jointIdx];
+                                ptsData[k * 3 + 0] = mat[12];
+                                ptsData[k * 3 + 1] = mat[13];
+                                ptsData[k * 3 + 2] = mat[14];
+                            }
+                            device.queue.writeBuffer(skeletonPointBuffer, 0, ptsData);
+                        }
+
+                        // Store globalTransforms for bone label updates
+                        window.currentGlobalTransforms = globalTransforms;
+
+                    }
+                }
+
+                const aspect = canvas.width / canvas.height;
+
+                // Model Matrix (Rotation)
+                let modelMat = new Float32Array([
+                    1, 0, 0, 0,
+                    0, 1, 0, 0,
+                    0, 0, 1, 0,
+                    0, 0, 0, 1
+                ]);
+                modelMat = mat4RotateX(modelMat, rotation.x);
+                modelMat = mat4RotateY(modelMat, rotation.y);
+
+                // View Matrix (Translate Z)
+                const viewMat = new Float32Array([
+                    1, 0, 0, 0,
+                    0, 1, 0, 0,
+                    0, 0, 1, 0,
+                    0, 0, -cameraDistance, 1
+                ]);
+
+                // Projection
+                const f = 1.0 / Math.tan(Math.PI / 8); // 45 deg fov / 2
+                // Increase zFar from 100 to 20000 to accommodate large scenes or distant models
+                const zNear = 0.1;
+                const zFar = 20000.0;
+                const projMat = new Float32Array([
+                    f / aspect, 0, 0, 0,
+                    0, f, 0, 0,
+                    0, 0, (zFar + zNear) / (zNear - zFar), -1,
+                    0, 0, (2 * zFar * zNear) / (zNear - zFar), 0
+                ]);
+
+                // MVP = Proj * View * Model
+                const multiply = (a, b) => {
+                    const out = new Float32Array(16);
+                    for (let r = 0; r < 4; ++r) {
+                        for (let c = 0; c < 4; ++c) {
+                            let sum = 0;
+                            for (let k = 0; k < 4; ++k) {
+                                sum += a[k * 4 + r] * b[c * 4 + k];
+                            }
+                            out[c * 4 + r] = sum;
+                        }
+                    }
+                    return out;
+                };
+
+
+                // Center the model in World Space
+                const centerTrans = window.modelCentering || { x: 0, y: 0, z: 0 };
+                const centerMat = new Float32Array([
+                    1, 0, 0, 0,
+                    0, 1, 0, 0,
+                    0, 0, 1, 0,
+                    centerTrans.x, centerTrans.y, centerTrans.z, 1
+                ]);
+
+                // M = Rot * Center
+                const combinedModel = multiply(modelMat, centerMat);
+
+                const vm = multiply(viewMat, combinedModel); // V * M
+                const mvp = multiply(projMat, vm);     // P * V * M
+
+                device.queue.writeBuffer(uniformBuffer, 0, mvp);
+                device.queue.writeBuffer(uniformBuffer, 64, vm); // viewModel matrix for view-space lighting
+                for (const materialUniformBuffer of materialUniformBuffers) {
+                    device.queue.writeBuffer(materialUniformBuffer, 0, mvp);
+                    device.queue.writeBuffer(materialUniformBuffer, 64, vm);
+                    device.queue.writeBuffer(materialUniformBuffer, 128, initialLightDir);
+                }
+
+                const commandEncoder = device.createCommandEncoder();
+                const textureView = context.getCurrentTexture().createView();
+                const msaaView = msaaColorTexture.createView();
+
+                const renderPassDescriptor = {
+                    colorAttachments: [{
+                        view: msaaView,
+                        resolveTarget: textureView,
+                        clearValue: { r: 0.1, g: 0.1, b: 0.1, a: 1.0 },
+                        loadOp: 'clear',
+                        storeOp: 'discard',
+                    }],
+                    depthStencilAttachment: {
+                        view: depthTexture.createView(),
+                        depthClearValue: 1.0,
+                        depthLoadOp: 'clear',
+                        depthStoreOp: 'discard',
+                    },
+                };
+
+                // We have per-material bind groups created in loadScene: use them per-draw.
+
+                const passEncoder = commandEncoder.beginRenderPass(renderPassDescriptor);
+
+                const showFaces = document.getElementById('showFaces').checked;
+                const showLines = document.getElementById('showLines').checked;
+                const showPoints = document.getElementById('showPoints').checked;
+
+                if (showFaces && materialBuffers && materialBuffers.length > 0) {
+                    passEncoder.setPipeline(pipelineFaces);
+                    for (const mb of materialBuffers) {
+                        const bg = materialBindGroups[mb.name] || materialBindGroups['default'];
+                        passEncoder.setBindGroup(0, bg);
+                        passEncoder.setVertexBuffer(0, mb.buffer);
+                        passEncoder.draw(mb.count);
+                    }
+                }
+
+                if (showLines && lineVertexBuffer) {
+                    passEncoder.setPipeline(pipelineLines);
+                    const bgLine = materialBindGroups['default'];
+                    passEncoder.setBindGroup(0, bgLine);
+                    passEncoder.setVertexBuffer(0, lineVertexBuffer);
+                    passEncoder.draw(lineVertexCount);
+                }
+
+                // Draw skeleton
+                const showSkeleton = document.getElementById('showSkeleton').checked;
+                if (showSkeleton && skeletonLineBuffer && skeletonLineCount > 0) {
+                    passEncoder.setPipeline(pipelineSkeletonLines);
+                    const bgSk = materialBindGroups['default'];
+                    passEncoder.setBindGroup(0, bgSk);
+                    passEncoder.setVertexBuffer(0, skeletonLineBuffer);
+                    passEncoder.draw(skeletonLineCount);
+                }
+                if (showSkeleton && skeletonPointBuffer && skeletonPointCount > 0) {
+                    passEncoder.setPipeline(pipelineSkeletonPoints);
+                    const bgSk2 = materialBindGroups['default'];
+                    passEncoder.setBindGroup(0, bgSk2);
+                    passEncoder.setVertexBuffer(0, skeletonPointBuffer);
+                    passEncoder.draw(skeletonPointCount);
+                }
+
+                if (showPoints && materialBuffers && materialBuffers.length > 0) {
+                    passEncoder.setPipeline(pipelinePoints);
+                    for (const mb of materialBuffers) {
+                        const bgp = materialBindGroups[mb.name] || materialBindGroups['default'];
+                        passEncoder.setBindGroup(0, bgp);
+                        passEncoder.setVertexBuffer(0, mb.buffer);
+                        passEncoder.draw(mb.count);
+                    }
+                }
+
+                passEncoder.end();
+
+                device.queue.submit([commandEncoder.finish()]);
+
+                // Update bone labels after rendering
+                const showSkel = document.getElementById('showSkeleton').checked;
+                const showBoneNames = document.getElementById('showBoneNames').checked;
+                if (window.currentGlobalTransforms) {
+                    updateBoneLabels(window.currentGlobalTransforms, mvp, canvas.width, canvas.height, showSkel && showBoneNames);
+                } else {
+                    updateBoneLabels(null, null, canvas.width, canvas.height, false);
+                }
+
+                requestAnimationFrame(frame);
+            }
+
+            requestAnimationFrame(frame);
+        }
+
+        init();
+    </script>
+</body>
+
+</html>
