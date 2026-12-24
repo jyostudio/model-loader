@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <created>2026-01-01T00:00:00Z</created>
+    <modified>2026-01-01T00:00:00Z</modified>
+    <unit name="meter" meter="1"/>
+    <up_axis>Y_UP</up_axis>
+  </asset>
+  <library_images>
+    <image id="imgBase"><init_from>textures/base.png</init_from></image>
+    <image id="imgBump"><init_from>textures/height.png</init_from></image>
+  </library_images>
+  <library_effects>
+    <effect id="eff-glsl">
+      <profile_GLSL platform="PC">
+        <newparam sid="fvDiffuse_E0_P0"><float4>0.2 0.4 0.6 1</float4></newparam>
+        <newparam sid="fvAmbient_E0_P0"><float4>0.1 0.1 0.1 1</float4></newparam>
+        <newparam sid="fvSpecular_E0_P0"><float4>1 1 1 1</float4></newparam>
+        <newparam sid="fSpecularPower_E0_P0"><float>25</float></newparam>
+        <newparam sid="baseSurface"><surface type="2D"><init_from>imgBase</init_from></surface></newparam>
+        <newparam sid="baseMap_E0_P0_Sampler">
+          <sampler2D>
+            <source>baseSurface</source>
+            <wrap_s>REPEAT</wrap_s>
+            <wrap_t>REPEAT</wrap_t>
+            <minfilter>LINEAR_MIPMAP_LINEAR</minfilter>
+            <magfilter>LINEAR</magfilter>
+          </sampler2D>
+        </newparam>
+        <newparam sid="bumpSurface"><surface type="2D"><init_from>imgBump</init_from></surface></newparam>
+        <newparam sid="bumpSampler">
+          <sampler2D>
+            <source>bumpSurface</source>
+            <wrap_s>CLAMP</wrap_s>
+            <minfilter>LINEAR</minfilter>
+          </sampler2D>
+        </newparam>
+        <technique sid="common">
+          <pass>
+            <states>
+              <blend_enable>true</blend_enable>
+              <depth_test><func>LEQUAL</func></depth_test>
+            </states>
+            <shader stage="VERTEX">
+              <sources>
+                <inline>#version 120
+attribute vec3 position;
+varying vec3 vPos;
+void main() { vPos = position; gl_Position = vec4(position, 1.0); }</inline>
+              </sources>
+            </shader>
+            <shader stage="FRAGMENT">
+              <sources>
+                <inline>#version 120
+uniform vec4 fvDiffuse_E0_P0;
+uniform sampler2D baseMap_E0_P0_Sampler;
+varying vec3 vPos;
+void main() { gl_FragColor = fvDiffuse_E0_P0; }</inline>
+              </sources>
+            </shader>
+            <diffuse><param ref="fvDiffuse_E0_P0"/></diffuse>
+            <ambient><param ref="fvAmbient_E0_P0"/></ambient>
+            <specular><param ref="fvSpecular_E0_P0"/></specular>
+            <shininess><param ref="fSpecularPower_E0_P0"/></shininess>
+            <bump><texture texture="bumpSampler" texcoord="UV1" unit="1"/></bump>
+          </pass>
+        </technique>
+      </profile_GLSL>
+    </effect>
+    <effect id="eff-cg">
+      <profile_CG platform="PC">
+        <newparam sid="cgDiffuse"><float4>0.1 0.8 0.2 1</float4></newparam>
+        <newparam sid="cgSpecular"><float4>0.5 0.5 0.5 1</float4></newparam>
+        <technique sid="cgTech">
+          <pass>
+            <program>
+              <shader stage="VERTEX" entry="main">
+                <sources>
+                  <import ref="cgVertexProgram"/>
+                  <inline>float4 main(float3 p : POSITION) : POSITION { return float4(p, 1.0); }</inline>
+                </sources>
+              </shader>
+            </program>
+            <diffuse><param ref="cgDiffuse"/></diffuse>
+            <specular><param ref="cgSpecular"/></specular>
+            <shininess><float>12</float></shininess>
+          </pass>
+        </technique>
+      </profile_CG>
+    </effect>
+    <effect id="eff-hlsl">
+      <profile_HLSL platform="DX9">
+        <newparam sid="diffuseSurface"><surface type="2D"><init_from>imgBase</init_from></surface></newparam>
+        <newparam sid="diffuseSampler">
+          <sampler2D>
+            <source>diffuseSurface</source>
+            <wrap_s>WRAP</wrap_s>
+            <minfilter>LINEAR</minfilter>
+          </sampler2D>
+        </newparam>
+        <newparam sid="hlslSpecularPower"><float>8</float></newparam>
+        <technique sid="hlslTech">
+          <pass>
+            <shader stage="PIXEL">
+              <sources>
+                <inline>sampler2D diffuseSampler;
+float4 main(float2 uv : TEXCOORD0) : COLOR { return float4(1, 1, 1, 1); }</inline>
+              </sources>
+            </shader>
+            <shininess><param ref="hlslSpecularPower"/></shininess>
+            <emission><color>0.05 0.06 0.07 1</color></emission>
+            <texture unit="0" sampler="diffuseSampler" texcoord="UV0"/>
+          </pass>
+        </technique>
+      </profile_HLSL>
+    </effect>
+    <effect id="eff-gles">
+      <profile_GLES platform="GLES-1.0">
+        <newparam sid="glesDiffuse"><float4>0.3 0.3 0.3 1</float4></newparam>
+        <technique sid="glesTech">
+          <pass>
+            <diffuse><param ref="glesDiffuse"/></diffuse>
+            <transparent opaque="RGB_ZERO"><color>0.5 0.5 0.5 1</color></transparent>
+            <transparency><float>0.5</float></transparency>
+          </pass>
+        </technique>
+      </profile_GLES>
+    </effect>
+  </library_effects>
+  <library_materials>
+    <material id="mat-glsl" name="GLSLMat">
+      <instance_effect url="#eff-glsl">
+        <technique_hint platform="PC" profile="GLSL" ref="common"/>
+        <setparam ref="#fSpecularPower_E0_P0"><float>64</float></setparam>
+        <setparam ref="#fvDiffuse_E0_P0"><float4>0.9 0.1 0.1 1</float4></setparam>
+      </instance_effect>
+    </material>
+    <material id="mat-cg" name="CGMat">
+      <instance_effect url="#eff-cg">
+        <setparam ref="#cgDiffuse"><float4>0.25 0.75 0.25 1</float4></setparam>
+      </instance_effect>
+    </material>
+    <material id="mat-hlsl" name="HLSLMat">
+      <instance_effect url="#eff-hlsl"/>
+    </material>
+    <material id="mat-gles" name="GLESMat">
+      <instance_effect url="#eff-gles"/>
+    </material>
+  </library_materials>
+  <library_geometries>
+    <geometry id="tri" name="Tri">
+      <mesh>
+        <source id="p">
+          <float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array>
+          <technique_common>
+            <accessor source="#pa" count="3" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+        <triangles material="surf" count="1">
+          <input semantic="VERTEX" source="#v" offset="0"/>
+          <p>0 1 2</p>
+        </triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="n-glsl" name="GlslNode">
+        <instance_geometry url="#tri">
+          <bind_material><technique_common>
+            <instance_material symbol="surf" target="#mat-glsl"/>
+          </technique_common></bind_material>
+        </instance_geometry>
+      </node>
+      <node id="n-cg" name="CgNode">
+        <translate>2 0 0</translate>
+        <instance_geometry url="#tri">
+          <bind_material><technique_common>
+            <instance_material symbol="surf" target="#mat-cg"/>
+          </technique_common></bind_material>
+        </instance_geometry>
+      </node>
+      <node id="n-hlsl" name="HlslNode">
+        <translate>4 0 0</translate>
+        <instance_geometry url="#tri">
+          <bind_material><technique_common>
+            <instance_material symbol="surf" target="#mat-hlsl"/>
+          </technique_common></bind_material>
+        </instance_geometry>
+      </node>
+      <node id="n-gles" name="GlesNode">
+        <translate>6 0 0</translate>
+        <instance_geometry url="#tri">
+          <bind_material><technique_common>
+            <instance_material symbol="surf" target="#mat-gles"/>
+          </technique_common></bind_material>
+        </instance_geometry>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

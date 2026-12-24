@@ -1,0 +1,24 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+    subLayers = [@sub.usda@ (offset = 2; scale = 3)]
+)
+def Xform "Root"
+{
+    token[] customTokens.timeSamples = {
+        0: ["a", "b"],
+        10: ["c", "d"],
+    }
+    float[] primvars:displayOpacity = [0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,1,0.1,0.2,0.3,0.4,0.5,0.6] (
+        interpolation = "vertex"
+    )
+    def Mesh "Tri"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0,1,2]
+        point3f[] points = [(0,0,0),(1,0,0),(0,1,0)]
+        uniform token subdivisionScheme = "none"
+    }
+}

@@ -1,0 +1,96 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "Root" (
+    prepend apiSchemas = ["MaterialBindingAPI", "CollectionAPI:materialBind:full", "CollectionAPI:materialBind:ref"]
+)
+{
+    rel material:binding = </Root/MatBlue>
+    rel material:binding:collection:full = [</Root.collection:materialBind:full>, </Root/MatRed>]
+    rel material:binding:collection:ref = [</Root.collection:materialBind:ref>, </Root/MatGreen>]
+    string collection:materialBind:full:membershipExpression = "(//Root/A//* - //Root/A/Drop) + //Root/B{name:B}"
+    string collection:materialBind:ref:membershipExpression = "//Root/C* & ~%/Root:collection:materialBind:full"
+    token collection:materialBind:full:expansionRule = "expandPrims"
+    token collection:materialBind:ref:expansionRule = "expandPrims"
+    def Scope "A"
+    {
+        def Mesh "Keep" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+            uniform token subdivisionScheme = "none"
+        }
+        def Mesh "Drop" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+            uniform token subdivisionScheme = "none"
+        }
+    }
+    def Mesh "B" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        uniform token subdivisionScheme = "none"
+    }
+    def Mesh "C" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        uniform token subdivisionScheme = "none"
+    }
+    def Mesh "D" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        uniform token subdivisionScheme = "none"
+    }
+    def Material "MatRed"
+    {
+        token outputs:surface.connect = </Root/MatRed/S.outputs:surface>
+        def Shader "S"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (1, 0, 0)
+            token outputs:surface
+        }
+    }
+    def Material "MatGreen"
+    {
+        token outputs:surface.connect = </Root/MatGreen/S.outputs:surface>
+        def Shader "S"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0, 0.5, 0)
+            token outputs:surface
+        }
+    }
+    def Material "MatBlue"
+    {
+        token outputs:surface.connect = </Root/MatBlue/S.outputs:surface>
+        def Shader "S"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0, 0, 1)
+            token outputs:surface
+        }
+    }
+}

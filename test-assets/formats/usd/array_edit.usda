@@ -1,0 +1,33 @@
+#usda 1.2
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+    startTimeCode = 0
+    endTimeCode = 2
+    subLayers = [@array_edit_base.usda@]
+)
+def Xform "Root"
+{
+    def Mesh "Tri"
+    {
+        point3f[] points = edit [
+            write (2, 0, 0) to [1]
+            append (0, 2, 0)
+            minsize 5 fill (9, 9, 9)
+        ]
+        float[] weights = edit [
+            prepend 0
+            write [0] to [2]
+            erase [-1]
+            resize 4 fill 7
+        ]
+        float[] weights.timeSamples = {
+            0: [1, 2, 3],
+            1: edit [
+                append 4
+                write 9 to [0]
+            ],
+        }
+    }
+}

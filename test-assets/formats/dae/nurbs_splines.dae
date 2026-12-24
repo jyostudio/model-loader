@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <created>2026-01-01T00:00:00Z</created>
+    <modified>2026-01-01T00:00:00Z</modified>
+    <unit name="meter" meter="1"/>
+    <up_axis>Z_UP</up_axis>
+  </asset>
+  <library_effects>
+    <effect id="patch-effect">
+      <profile_COMMON>
+        <technique sid="common">
+          <phong>
+            <diffuse><color>0.8 0.2 0.1 1</color></diffuse>
+          </phong>
+        </technique>
+      </profile_COMMON>
+    </effect>
+  </library_effects>
+  <library_materials>
+    <material id="patch-mat" name="PatchMat">
+      <instance_effect url="#patch-effect"/>
+    </material>
+  </library_materials>
+  <library_geometries>
+    <geometry id="arc-curve" name="RationalArc">
+      <spline degree="2" type="nurbs" closed="false" segments="8" material="ArcMat">
+        <source id="arc-pos">
+          <float_array id="arc-pos-array" count="9">1 0 0 1 1 0 0 1 0</float_array>
+          <technique_common>
+            <accessor source="#arc-pos-array" count="3" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <weights>1 0.7071067811865476 1</weights>
+        <knots>0 0 0 1 1 1</knots>
+        <control_vertices>
+          <input semantic="POSITION" source="#arc-pos"/>
+        </control_vertices>
+      </spline>
+    </geometry>
+    <geometry id="closed-bspline" name="ClosedBSpline">
+      <spline degree="2" closed="true" closed_u="true" segments="16">
+        <source id="cb-pos">
+          <float_array id="cb-pos-array" count="12">0 0 0 2 0 0 2 2 0 0 2 0</float_array>
+          <technique_common>
+            <accessor source="#cb-pos-array" count="4" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <control_vertices>
+          <input semantic="POSITION" source="#cb-pos"/>
+        </control_vertices>
+      </spline>
+    </geometry>
+    <geometry id="nurbs-patch" name="NurbsPatch">
+      <spline type="nurbs" degree_u="2" degree_v="2" u_count="3" v_count="3" u_samples="8" v_samples="8" material="PatchMat">
+        <source id="np-pos">
+          <float_array id="np-pos-array" count="27">0 0 0 1 0 0 2 0 0 0 1 0 1 1 2 2 1 0 0 2 0 1 2 0 2 2 0</float_array>
+          <technique_common>
+            <accessor source="#np-pos-array" count="9" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <source id="np-uv">
+          <float_array id="np-uv-array" count="18">0 0 0.5 0 1 0 0 0.5 0.5 0.5 1 0.5 0 1 0.5 1 1 1</float_array>
+          <technique_common>
+            <accessor source="#np-uv-array" count="9" stride="2">
+              <param name="S" type="float"/><param name="T" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <knots_u>0 0 0 1 1 1</knots_u>
+        <knots_v>0 0 0 1 1 1</knots_v>
+        <control_vertices>
+          <input semantic="POSITION" source="#np-pos"/>
+          <input semantic="TEXCOORD" source="#np-uv"/>
+        </control_vertices>
+      </spline>
+    </geometry>
+    <geometry id="trimmed-patch" name="TrimmedPatch">
+      <nurbs type="bezier" u_count="2" v_count="2">
+        <source id="tp-pos">
+          <float_array id="tp-pos-array" count="12">0 0 0 1 0 0 0 1 0 1 1 0</float_array>
+          <technique_common>
+            <accessor source="#tp-pos-array" count="4" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <control_vertices>
+          <input semantic="POSITION" source="#tp-pos"/>
+        </control_vertices>
+        <trim_loop points="0 0 1 0 0 1"/>
+      </nurbs>
+    </geometry>
+    <geometry id="arc-hull" name="ArcControlHull">
+      <convex_mesh convex_hull_of="#arc-curve"/>
+    </geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="arc-node" name="ArcNode">
+        <instance_geometry url="#arc-curve"/>
+      </node>
+      <node id="closed-node" name="ClosedNode">
+        <translate>0 0 1</translate>
+        <instance_geometry url="#closed-bspline"/>
+      </node>
+      <node id="patch-node" name="PatchNode">
+        <instance_geometry url="#nurbs-patch">
+          <bind_material>
+            <technique_common>
+              <instance_material symbol="PatchMat" target="#patch-mat"/>
+            </technique_common>
+          </bind_material>
+        </instance_geometry>
+      </node>
+      <node id="trim-node" name="TrimNode">
+        <instance_geometry url="#trimmed-patch"/>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene>
+    <instance_visual_scene url="#Scene"/>
+  </scene>
+</COLLADA>

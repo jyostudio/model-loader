@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <created>2026-01-01T00:00:00Z</created>
+    <modified>2026-01-01T00:00:00Z</modified>
+    <unit name="meter" meter="1"/>
+    <up_axis>Y_UP</up_axis>
+  </asset>
+  <library_geometries>
+    <geometry id="brep-quad" name="BrepQuad">
+      <brep>
+        <positions>0 0 0 1 0 0 1 1 0 0 1 0</positions>
+        <face><p>0 1 2 3</p></face>
+      </brep>
+    </geometry>
+    <geometry id="csg-cut" name="CsgCut">
+      <csg operation="difference">
+        <box size="2 2 2"/>
+        <box size="1 1 1" center="1 1 1"/>
+      </csg>
+    </geometry>
+    <geometry id="mesh-g" name="MarkerMesh">
+      <mesh>
+        <source id="mp">
+          <float_array id="mpa" count="9">0 0 0 0.2 0 0 0 0.2 0</float_array>
+          <technique_common>
+            <accessor source="#mpa" count="3" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="mv"><input semantic="POSITION" source="#mp"/></vertices>
+        <triangles count="1"><input semantic="VERTEX" source="#mv" offset="0"/><p>0 1 2</p></triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_kinematics_models>
+    <kinematics_model id="km-arm" name="ArmKinematics">
+      <link sid="base"/>
+      <joint sid="j1" name="Shoulder" type="revolute">
+        <axis><xyz>0 0 1</xyz></axis>
+        <origin><xyz>0 0 1</xyz></origin>
+        <limits>
+          <min><float>-1.57</float></min>
+          <max><float>1.57</float></max>
+        </limits>
+        <attachment_full joint="j2" link="arm"/>
+      </joint>
+      <link sid="arm"/>
+      <joint sid="j2" name="Slider" type="prismatic">
+        <axis><xyz>1 0 0</xyz></axis>
+        <origin><xyz>0 0 0</xyz></origin>
+        <attachment_start joint="arm" link="base"/>
+      </joint>
+      <link sid="slider"/>
+    </kinematics_model>
+  </library_kinematics_models>
+  <library_kinematics_scenes>
+    <kinematics_scene id="ks-arm" name="ArmScene">
+      <instance_kinematics_model url="#km-arm" sid="armModel"/>
+      <bind_joint_axis target="j1.axis">
+        <axis>j1/axis</axis>
+        <value>0.5</value>
+      </bind_joint_axis>
+    </kinematics_scene>
+  </library_kinematics_scenes>
+  <library_physics_materials>
+    <physics_material id="pm-rubber" name="Rubber">
+      <technique_common>
+        <friction><float>0.7</float></friction>
+        <restitution><float>0.2</float></restitution>
+      </technique_common>
+    </physics_material>
+  </library_physics_materials>
+  <library_physics_models>
+    <physics_model id="pm1" name="PhysicsModel">
+      <rigid_body sid="body1" name="Body1">
+        <technique_common>
+          <dynamic>true</dynamic>
+          <mass>2.5</mass>
+          <inertia>1 2 3</inertia>
+        </technique_common>
+        <instance_shape url="#brep-quad" sid="shape1"/>
+      </rigid_body>
+      <rigid_body sid="body2" name="Body2">
+        <technique_common>
+          <dynamic>false</dynamic>
+          <mass>5</mass>
+          <inertia>4 5 6</inertia>
+        </technique_common>
+        <instance_shape url="#csg-cut" sid="shape2"/>
+      </rigid_body>
+      <rigid_constraint sid="hinge1" name="Hinge">
+        <ref attachment="frame1">body1</ref>
+        <ref attachment="frame2">body2</ref>
+        <attachment_linear>0 0 0</attachment_linear>
+        <attachment_angular>0 0 1</attachment_angular>
+        <limits>
+          <linear><min>0</min><max>0</max></linear>
+          <angular><min>-1.57</min><max>1.57</max></angular>
+        </limits>
+      </rigid_constraint>
+    </physics_model>
+  </library_physics_models>
+  <library_physics_scenes>
+    <physics_scene id="ps1" name="PhysicsScene">
+      <technique_common>
+        <gravity>0 -9.8 0</gravity>
+        <time_step>0.01</time_step>
+      </technique_common>
+      <instance_physics_model url="#pm1" sid="inst1">
+        <instance_rigid_body body="body1" target="#node-brep" sid="irb1">
+          <technique_common>
+            <dynamic>true</dynamic>
+            <mass>3</mass>
+            <velocity>1 2 3</velocity>
+            <angular_velocity>0 0 0.5</angular_velocity>
+          </technique_common>
+        </instance_rigid_body>
+        <instance_rigid_constraint constraint="hinge1" target="#node-csg"/>
+      </instance_physics_model>
+    </physics_scene>
+  </library_physics_scenes>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="node-brep" name="BrepNode">
+        <instance_geometry url="#brep-quad"/>
+        <instance_rigid_body body="body1" target="#node-brep"/>
+      </node>
+      <node id="node-csg" name="CsgNode">
+        <instance_geometry url="#csg-cut"/>
+      </node>
+      <node id="node-marker" name="MarkerNode">
+        <instance_geometry url="#mesh-g"/>
+        <instance_kinematics_scene url="#ks-arm" sid="kinInst"/>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

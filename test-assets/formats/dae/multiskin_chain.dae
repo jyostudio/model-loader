@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <created>2026-01-01T00:00:00Z</created>
+    <modified>2026-01-01T00:00:00Z</modified>
+    <unit name="meter" meter="1"/>
+    <up_axis>Y_UP</up_axis>
+  </asset>
+  <library_geometries>
+    <geometry id="g" name="ChainTriangle">
+      <mesh>
+        <source id="p">
+          <float_array id="pa" count="9">1 0 0 0 1 0 0 0 1</float_array>
+          <technique_common>
+            <accessor source="#pa" count="3" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+        <triangles count="1"><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 2</p></triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_controllers>
+    <controller id="skin-inner" name="InnerSkin">
+      <skin source="#g">
+        <bind_shape_matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</bind_shape_matrix>
+        <source id="inner-joints">
+          <Name_array id="inner-joints-array" count="2">innerA innerB</Name_array>
+          <technique_common>
+            <accessor source="#inner-joints-array" count="2" stride="1"><param name="JOINT" type="Name"/></accessor>
+          </technique_common>
+        </source>
+        <source id="inner-ibms">
+          <float_array id="inner-ibms-array" count="32">1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</float_array>
+          <technique_common>
+            <accessor source="#inner-ibms-array" count="2" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor>
+          </technique_common>
+        </source>
+        <source id="inner-weights">
+          <float_array id="inner-weights-array" count="4">1 0.5 0.5 0.5</float_array>
+          <technique_common>
+            <accessor source="#inner-weights-array" count="4" stride="1"><param name="WEIGHT" type="float"/></accessor>
+          </technique_common>
+        </source>
+        <joints>
+          <input semantic="JOINT" source="#inner-joints"/>
+          <input semantic="INV_BIND_MATRICES" source="#inner-ibms"/>
+        </joints>
+        <vertex_weights count="3">
+          <input semantic="JOINT" source="#inner-joints" offset="0"/>
+          <input semantic="WEIGHT" source="#inner-weights" offset="1"/>
+          <vcount>1 2 2</vcount>
+          <v>1 0 0 1 1 2 0 3 -1 2</v>
+        </vertex_weights>
+        <skeleton>#rig</skeleton>
+      </skin>
+    </controller>
+    <controller id="skin-outer" name="OuterSkin">
+      <skin source="#skin-inner">
+        <bind_shape_matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</bind_shape_matrix>
+        <source id="outer-joints">
+          <Name_array id="outer-joints-array" count="2">outerA outerB</Name_array>
+          <technique_common>
+            <accessor source="#outer-joints-array" count="2" stride="1"><param name="JOINT" type="Name"/></accessor>
+          </technique_common>
+        </source>
+        <source id="outer-ibms">
+          <float_array id="outer-ibms-array" count="32">1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</float_array>
+          <technique_common>
+            <accessor source="#outer-ibms-array" count="2" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor>
+          </technique_common>
+        </source>
+        <source id="outer-weights">
+          <float_array id="outer-weights-array" count="4">1 0.5 0.5 0.5</float_array>
+          <technique_common>
+            <accessor source="#outer-weights-array" count="4" stride="1"><param name="WEIGHT" type="float"/></accessor>
+          </technique_common>
+        </source>
+        <joints>
+          <input semantic="JOINT" source="#outer-joints"/>
+          <input semantic="INV_BIND_MATRICES" source="#outer-ibms"/>
+        </joints>
+        <vertex_weights count="3">
+          <input semantic="JOINT" source="#outer-joints" offset="0"/>
+          <input semantic="WEIGHT" source="#outer-weights" offset="1"/>
+          <vcount>1 2 1</vcount>
+          <v>1 0 0 1 1 2 0 0</v>
+        </vertex_weights>
+        <skeleton>#rig</skeleton>
+      </skin>
+    </controller>
+  </library_controllers>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="rig" name="Rig">
+        <node id="innerA" name="InnerA" sid="innerA"><translate>1 0 0</translate></node>
+        <node id="innerB" name="InnerB" sid="innerB"><translate>2 0 0</translate></node>
+        <node id="outerA" name="OuterA" sid="outerA"><translate>0 10 0</translate></node>
+        <node id="outerB" name="OuterB" sid="outerB"><translate>0 20 0</translate></node>
+        <node id="chain-mesh" name="ChainMesh">
+          <instance_controller url="#skin-outer"/>
+        </node>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

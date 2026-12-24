@@ -1,0 +1,45 @@
+#usda 1.0
+(
+    customLayerData = {
+        string author = "audit"
+        bool enabled = 1
+        dictionary nested = {
+            int x = 4
+        }
+        double ratio = 1.5
+        int revision = 7
+        string[] tags = ["a", "b"]
+    }
+    defaultPrim = "Root"
+    doc = "layer doc"
+    metersPerUnit = 0.5
+    subLayers = [
+        @sub.usda@ (offset = 2; scale = 3)
+    ]
+    upAxis = "Z"
+)
+
+def Xform "Root"
+{
+    token[] customTokens = ["a", "b", "a"]
+    custom string note = "hello"
+    float[] primvars:displayOpacity = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6] (
+        interpolation = "vertex"
+    )
+    double3 xformOp:translate = (1, 0, 0)
+    double3 xformOp:translate.timeSamples = {
+        0: (0, 0, 0),
+        5: (5, 0, 0),
+        10: (15, 0, 0),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    def Mesh "Tri"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        uniform token subdivisionScheme = "none"
+    }
+}
+

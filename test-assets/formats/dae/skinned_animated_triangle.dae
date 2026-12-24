@@ -1,0 +1,97 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <created>2026-01-01T00:00:00Z</created>
+    <modified>2026-01-01T00:00:00Z</modified>
+    <unit name="meter" meter="1"/>
+    <up_axis>Y_UP</up_axis>
+  </asset>
+  <library_geometries>
+    <geometry id="tri-geom" name="SkinnedTriangle">
+      <mesh>
+        <source id="tri-pos">
+          <float_array id="tri-pos-array" count="9">0 0 0 1 0 0 0 1 0</float_array>
+          <technique_common>
+            <accessor source="#tri-pos-array" count="3" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="tri-verts"><input semantic="POSITION" source="#tri-pos"/></vertices>
+        <triangles count="1">
+          <input semantic="VERTEX" source="#tri-verts" offset="0"/>
+          <p>0 1 2</p>
+        </triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_controllers>
+    <controller id="armature-skin" name="ArmatureSkin">
+      <skin source="#tri-geom">
+        <bind_shape_matrix>1 0 0 2 0 1 0 0 0 0 1 0 0 0 0 1</bind_shape_matrix>
+        <source id="skin-joints">
+          <Name_array id="skin-joints-array" count="2">joint-root joint-bone</Name_array>
+          <technique_common>
+            <accessor source="#skin-joints-array" count="2" stride="1"><param name="JOINT" type="Name"/></accessor>
+          </technique_common>
+        </source>
+        <source id="skin-ibms">
+          <float_array id="skin-ibms-array" count="32">1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 1 0 0 0 0 1 0 0 0 0 1 -1 0 0 0 1</float_array>
+          <technique_common>
+            <accessor source="#skin-ibms-array" count="2" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor>
+          </technique_common>
+        </source>
+        <source id="skin-weights">
+          <float_array id="skin-weights-array" count="3">1 0.25 0.75</float_array>
+          <technique_common>
+            <accessor source="#skin-weights-array" count="3" stride="1"><param name="WEIGHT" type="float"/></accessor>
+          </technique_common>
+        </source>
+        <joints>
+          <input semantic="JOINT" source="#skin-joints"/>
+          <input semantic="INV_BIND_MATRICES" source="#skin-ibms"/>
+        </joints>
+        <vertex_weights count="3">
+          <input semantic="JOINT" source="#skin-joints" offset="0"/>
+          <input semantic="WEIGHT" source="#skin-weights" offset="1"/>
+          <vcount>1 2 1</vcount>
+          <v>0 0 0 1 1 2 0 0</v>
+        </vertex_weights>
+      </skin>
+    </controller>
+  </library_controllers>
+  <library_animations>
+    <animation id="swing-anim" name="Swing">
+      <source id="swing-time">
+        <float_array id="swing-time-array" count="2">0 2</float_array>
+        <technique_common><accessor source="#swing-time-array" count="2" stride="1"><param name="TIME" type="float"/></accessor></technique_common>
+      </source>
+      <source id="swing-angle">
+        <float_array id="swing-angle-array" count="2">0 90</float_array>
+        <technique_common><accessor source="#swing-angle-array" count="2" stride="1"><param name="ANGLE" type="float"/></accessor></technique_common>
+      </source>
+      <source id="swing-interp">
+        <IDREF_array id="swing-interp-array" count="1">LINEAR</IDREF_array>
+        <technique_common><accessor source="#swing-interp-array" count="1" stride="1"><param name="INTERPOLATION" type="IDREF"/></accessor></technique_common>
+      </source>
+      <sampler id="swing-sampler">
+        <input semantic="INPUT" source="#swing-time"/>
+        <input semantic="OUTPUT" source="#swing-angle"/>
+        <input semantic="INTERPOLATION" source="#swing-interp"/>
+      </sampler>
+      <channel source="#swing-sampler" target="joint-bone/swing-rotate.ANGLE"/>
+    </animation>
+  </library_animations>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="joint-root" name="Root">
+        <node id="joint-bone" name="Bone">
+          <translate>0 0 1</translate>
+          <rotate sid="swing-rotate">0 0 1 0</rotate>
+        </node>
+      </node>
+      <node id="skin-node" name="SkinNode"><instance_controller url="#armature-skin"/></node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

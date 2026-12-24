@@ -1,0 +1,81 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "Root"
+{
+    def BasisCurves "Linear"
+    {
+        uniform token type = "linear"
+        uniform token wrap = "nonperiodic"
+        int[] curveVertexCounts = [4]
+        point3f[] points = [(0, 0, 0), (0, 1, 0), (1, 2, 0), (2, 2, 0)]
+        float[] widths = [0.2]
+        texCoord2f[] primvars:st = [(0, 0), (0.33, 0), (0.66, 0), (1, 0)] (
+            interpolation = "vertex"
+        )
+        color3f[] primvars:displayColor = [(0.9, 0.1, 0.1)] (
+            interpolation = "constant"
+        )
+    }
+    def BasisCurves "CubicBezier"
+    {
+        uniform token type = "cubic"
+        uniform token basis = "bezier"
+        uniform token wrap = "nonperiodic"
+        int[] curveVertexCounts = [4]
+        point3f[] points = [(0, 0, 0), (0, 2, 0), (2, 2, 0), (2, 0, 0)]
+        float[] widths = [0.1]
+    }
+    def BasisCurves "CubicCatmull"
+    {
+        uniform token type = "cubic"
+        uniform token basis = "catmullRom"
+        uniform token wrap = "nonperiodic"
+        int[] curveVertexCounts = [5]
+        point3f[] points = [(0, 0, 0), (1, 1, 0), (2, 0, 0), (3, 1, 0), (4, 0, 0)]
+        float[] widths = [0.1]
+    }
+    def NurbsCurves "NurbsCurve"
+    {
+        uniform token wrap = "nonperiodic"
+        int[] curveVertexCounts = [4]
+        int order = 3
+        double[] knots = [0, 0, 0, 1, 2, 2, 2]
+        double2 range = (0, 2)
+        point3f[] points = [(0, 0, 0), (1, 2, 0), (2, 2, 0), (3, 0, 0)]
+        float[] widths = [0.2]
+        double[] pointWeights = [1, 1, 0.5, 1]
+    }
+    def HermiteCurves "Hermite"
+    {
+        int[] curveVertexCounts = [3]
+        point3f[] points = [(0, 0, 0), (1, 1, 0), (2, 0, 0)]
+        vector3f[] tangents = [(1, 2, 0), (1, 0, 0), (1, -2, 0)]
+        float[] widths = [0.1]
+    }
+    def NurbsPatch "Patch"
+    {
+        int uVertexCount = 3
+        int vVertexCount = 3
+        int uOrder = 3
+        int vOrder = 3
+        double[] uKnots = [0, 0, 0, 1, 1, 1]
+        double[] vKnots = [0, 0, 0, 1, 1, 1]
+        double2 uRange = (0, 1)
+        double2 vRange = (0, 1)
+        point3f[] points = [
+            (0, 0, 0), (1, 0, 0), (2, 0, 0),
+            (0, 1, 0.5), (1, 1, 1), (2, 1, 0.5),
+            (0, 2, 0), (1, 2, 0), (2, 2, 0)
+        ]
+        double[] pointWeights = [1, 1, 1, 1, 1, 1, 1, 1, 1]
+    }
+    def TetMesh "Tet"
+    {
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)]
+        int4[] tetVertexIndices = [(0, 1, 2, 3)]
+    }
+}

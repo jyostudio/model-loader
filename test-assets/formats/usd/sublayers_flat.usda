@@ -1,0 +1,53 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    doc = """Generated from Composed Stage of root layer /Users/nivk/Documents/jyostudio/model-loader/test-assets/formats/usd/sublayers_main.usda
+"""
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "Root"
+{
+    uniform token purpose = "default"
+    double3 xformOp:translate.timeSamples = {
+        2: (0, 0, 0),
+        32: (10, 0, 0),
+    }
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    def Mesh "BaseTri" (
+        apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        rel material:binding = </Root/Mat>
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        uniform token subdivisionScheme = "none"
+    }
+
+    def Material "Mat"
+    {
+        token outputs:surface.connect = </Root/Mat/S.outputs:surface>
+
+        def Shader "S"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0, 1, 0)
+            token outputs:surface
+        }
+    }
+
+    def Mesh "OverlayTri" (
+        apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        rel material:binding = </Root/Mat>
+        point3f[] points = [(0, 0, 2), (2, 0, 2), (0, 2, 2)]
+        uniform token subdivisionScheme = "none"
+    }
+}
+

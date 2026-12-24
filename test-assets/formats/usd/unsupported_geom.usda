@@ -1,0 +1,22 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "Root"
+{
+    def Cube "Box"
+    {
+        double size = 2
+    }
+    def Sphere "Ball"
+    {
+        double radius = 1
+    }
+    def PointInstancer "Points"
+    {
+        int[] protoIndices = [0]
+        point3f[] positions = [(0,0,0)]
+    }
+}

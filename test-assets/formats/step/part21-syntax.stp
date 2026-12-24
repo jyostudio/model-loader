@@ -1,0 +1,18 @@
+ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('STEP model-loader regression fixture'),'2;1');
+FILE_NAME('part21-syntax.stp','2026-12-23T00:00:00',('model-loader tests'),('jyostudio'),'hand-authored','step-regression fixture','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));
+ENDSEC;
+DATA;
+/* leading comment with ; and ( ) inside */
+#1=PRODUCT('id-1','Na''me \X2\00E9\X0\ \S\A','line one
+line two \\ backslash',());
+#2=(
+  NAMED_UNIT(*)
+  SI_UNIT(.MILLI.,.METRE.)
+);
+#3=TEST_ENTITY(1,-2.5,.5,1.E+3,.T.,.F.,.U.,$,*,LENGTH_MEASURE(25.4),/* inline ) ; */("0101"),(),((1,2),(3,4)));
+#4=DESCRIPTIVE_REPRESENTATION_ITEM('it''s;ok','value');
+ENDSEC;
+END-ISO-10303-21;

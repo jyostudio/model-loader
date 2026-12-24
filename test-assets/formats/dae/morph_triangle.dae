@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.5.0">
+  <asset><unit name="meter" meter="1"/><up_axis>Y_UP</up_axis></asset>
+  <library_geometries>
+    <geometry id="morph-base" name="MorphBase">
+      <mesh>
+        <source id="morph-pos">
+          <float_array id="morph-pos-array" count="9">0 0 0 1 0 0 0 1 0</float_array>
+          <technique_common><accessor source="#morph-pos-array" count="3" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>
+        </source>
+        <vertices id="morph-verts"><input semantic="POSITION" source="#morph-pos"/></vertices>
+        <triangles count="1"><input semantic="VERTEX" source="#morph-verts" offset="0"/><p>0 1 2</p></triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_controllers>
+    <controller id="morph-controller" name="MorphController">
+      <morph source="#morph-base" method="RELATIVE">
+        <source id="morph-targets">
+          <Name_array id="morph-targets-array" count="2">lift peak</Name_array>
+          <technique_common><accessor source="#morph-targets-array" count="2" stride="1"><param name="MORPH_TARGET" type="Name"/></accessor></technique_common>
+        </source>
+        <source id="morph-weights">
+          <float_array id="morph-weights-array" count="2">0.25 0.5</float_array>
+          <technique_common><accessor source="#morph-weights-array" count="2" stride="1"><param name="MORPH_WEIGHT" type="float"/></accessor></technique_common>
+        </source>
+        <source id="lift">
+          <float_array id="lift-array" count="9">0 0 1 0 0 1 0 0 1</float_array>
+          <technique_common><accessor source="#lift-array" count="3" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>
+        </source>
+        <source id="peak">
+          <float_array id="peak-array" count="9">0 0 0 0 1 0 0 0 0</float_array>
+          <technique_common><accessor source="#peak-array" count="3" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>
+        </source>
+        <targets>
+          <input semantic="MORPH_TARGET" source="#morph-targets"/>
+          <input semantic="MORPH_WEIGHT" source="#morph-weights"/>
+        </targets>
+      </morph>
+    </controller>
+  </library_controllers>
+  <library_animations>
+    <animation id="morph-anim" name="MorphSweep">
+      <source id="morph-time"><float_array id="morph-time-array" count="3">0 1 2</float_array><technique_common><accessor source="#morph-time-array" count="3" stride="1"><param name="TIME" type="float"/></accessor></technique_common></source>
+      <source id="morph-values"><float_array id="morph-values-array" count="6">0 0 1 0.5 0 1</float_array><technique_common><accessor source="#morph-values-array" count="3" stride="2"><param name="W0" type="float"/><param name="W1" type="float"/></accessor></technique_common></source>
+      <sampler id="morph-sampler"><input semantic="INPUT" source="#morph-time"/><input semantic="OUTPUT" source="#morph-values"/></sampler>
+      <channel source="#morph-sampler" target="morph-controller"/>
+    </animation>
+  </library_animations>
+  <library_visual_scenes>
+    <visual_scene id="Scene"><node id="morph-node" name="MorphNode"><instance_controller url="#morph-controller"/></node></visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

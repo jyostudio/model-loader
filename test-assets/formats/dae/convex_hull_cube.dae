@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset><unit name="meter" meter="1"/><up_axis>Y_UP</up_axis></asset>
+  <library_geometries>
+    <geometry id="point-cloud" name="PointCloud">
+      <mesh>
+        <source id="cloud-pos">
+          <float_array id="cloud-pos-array" count="36">-1 -1 -1 1 -1 -1 1 1 -1 -1 1 -1 -1 -1 1 1 -1 1 1 1 1 -1 1 1 0 0 0 1 0 0 0 1 0 0 0 1</float_array>
+          <technique_common><accessor source="#cloud-pos-array" count="12" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>
+        </source>
+        <vertices id="cloud-verts"><input semantic="POSITION" source="#cloud-pos"/></vertices>
+        <triangles count="1"><input semantic="VERTEX" source="#cloud-verts" offset="0"/><p>0 3 2</p></triangles>
+      </mesh>
+    </geometry>
+    <geometry id="cube-hull" name="CubeHull"><convex_mesh convex_hull_of="#point-cloud"/></geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="Scene"><node id="hull-node" name="HullNode"><translate>5 0 0</translate><instance_geometry url="#cube-hull"/></node></visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

@@ -1,0 +1,42 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "Root"
+{
+    def Scope "Prototypes"
+    {
+        def Cube "Cube" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            double size = 1
+            rel material:binding = </Root/Mat>
+        }
+        def Sphere "Sphere"
+        {
+            double radius = 0.5
+        }
+    }
+    def PointInstancer "Instances"
+    {
+        rel prototypes = [</Root/Prototypes/Cube>, </Root/Prototypes/Sphere>]
+        int[] protoIndices = [0, 1, 0]
+        point3f[] positions = [(0, 0, 0), (3, 0, 0), (0, 3, 0)]
+        quath[] orientations = [(1, 0, 0, 0), (0.7071067811865476, 0, 0, 0.7071067811865476), (1, 0, 0, 0)]
+        float3[] scales = [(1, 1, 1), (2, 2, 2), (0.5, 0.5, 0.5)]
+        int[] indices = [0, 1, 2]
+    }
+    def Material "Mat"
+    {
+        token outputs:surface.connect = </Root/Mat/S.outputs:surface>
+        def Shader "S"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.8, 0.5, 0.1)
+            token outputs:surface
+        }
+    }
+}

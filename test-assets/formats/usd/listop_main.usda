@@ -1,0 +1,25 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+    subLayers = [@listop_base.usda@]
+)
+def Xform "Root"
+{
+    def Xform "Order" (
+        prepend references = [@listop_c.usda@]
+    )
+    {
+    }
+    def Xform "Removed" (
+        delete references = [@listop_a.usda@]
+    )
+    {
+    }
+    def Xform "Payload" (
+        append payload = [@listop_c.usda@]
+    )
+    {
+    }
+}

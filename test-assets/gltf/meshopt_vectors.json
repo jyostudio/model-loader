@@ -1,0 +1,70 @@
+{
+  "oct8": {
+    "count": 4,
+    "stride": 4,
+    "filter": "OCTAHEDRAL",
+    "stream": "oAE/AAAA/X6EAT8AAAD9/oAAAQwAAAD+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAH8AfwA=",
+    "expected": "fwAAAACBAABZAFt/pwClfw=="
+  },
+  "oct12": {
+    "count": 4,
+    "stride": 8,
+    "filter": "OCTAHEDRAL",
+    "stream": "oAEnAAAABAE/AAAADQYVASQAAAABPwAAAA8QCAAAAQQAAAABDAAAAP4AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/BwAA/wcAAA==",
+    "expected": "/38AAAAAAAAAAAGAAAAAAHZaAACNWv9/iqUAAHOl/38="
+  },
+  "quat12": {
+    "count": 4,
+    "stride": 8,
+    "filter": "QUATERNION",
+    "stream": "oAEEAAAAAQwAAAAOAAAAAAEsAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD8Bw==",
+    "expected": "/38AAAAAAAAAAP9/AAAAAIJaAAAAAIJagloAAAAAglo="
+  },
+  "exp": {
+    "count": 2,
+    "stride": 12,
+    "filter": "EXPONENTIAL",
+    "stream": "oAEwAAAAfwEQAAAAAAEwAAAABAEwAAAApQEwAAAAXAABMAAAAAQBMAAAAGYBMAAAAGYBIAAAAAEwAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIA9zPR//fN///3",
+    "expected": "AACAPwA0u8EAAMy9AABgQAAAgL4AAMhC"
+  },
+  "color8": {
+    "count": 4,
+    "stride": 4,
+    "filter": "COLOR",
+    "stream": "oAE/AAAAfn1MAT8AAAD9/f4BPwAAAIOCgAE/AAAAfT9+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEB/wf8=",
+    "expected": "/gEA/wD+AIABAP9AZmZmvw=="
+  },
+  "color12": {
+    "count": 4,
+    "stride": 8,
+    "filter": "COLOR",
+    "stream": "oAEbAAAAzAE/AAAABgUEASkAAAABPwAAAA0PEAE4AAAAAwE/AAAAFhUIASEAAAABPwAAAAUDBgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE/wcB/P8P",
+    "expected": "7/8QAAAA//8AAO//AAAIgBAAAAD//wRAZmZmZmZm+78="
+  },
+  "attr_v0": {
+    "count": 17,
+    "stride": 16,
+    "filter": "NONE",
+    "stream": "oAcAG88QyKGyMRfhjIpgyWZLwAAAAF8HAIQH4SXgd1OovC3NMD+fuMAAAACWBwBMcudN1ovG8fBooxFXo0HAAAAAvwcAgP////3+/f79/v0FBAAAgAAAAAcAzkD+JzcPfHtxaF3HAFHGwAAAAPkHAFg7mERoTcCaITFHvndUOMAAAAAcBwCZOZElsd9L8a3QqVBnjNfAAAAAPAcA//8BAQT//f79/v3+/fz7QAAAAAcA3NB5u9cboAqQBatcr166wAAAAHYHANjaw9n+N8eSgyEWN+YHacAAAACeBwApFsFgj0sCVtI4SHgrIhHAAAAA6wcA///+//79AAMG/v3+/f79wAAAAP4HAIKEfW+/2GXwMI5ZspfvPcAAAABfBwByYZU3atuR7q0T/uKdsWDAAAAAsQcAAk5PYs+oJosS8cZgUnnqwAAAAGEFP//Yf//////+/f7/BP79wAAAAP4AAAAAAAAAAAAAAAAAAAAAAAAAACmZ2EAMOCJBNBgHQQ==",
+    "expected": "AAAAACmZ2EAMOCJBNBgHQfJCJkCQxYvAeqQNwXVRCMGKPl/AsKduQOIRGEG3IC9Bks3rQC/zJT+lr7fAeNUHwfa6xMAbFRI+R0LnQEC5OEGlKi9B/0m5QNvBn7/g7tDA/u7pwPciScDNpXlATIAkQeXETEE1giNBHUF6QBk3N8DZGNPA98+qwCKKpT6RrvFAaHZLQb6+U0FqSA5BqVf6P65ff8DypbvAZzcqwPBNgUDz+C1Bw4FmQRFCTkHDzORAIxAkPl/gjsA/JorAHD0UP77w+EBfpFpB55l0QdDuPUHxoKZANs6gvxaVhcBYlQDAy/yFQJnqNEFzYHxBOcV1QZtHJUEc+FJArq8GwAlsRMA="
+  },
+  "indices_u16": {
+    "count": 6,
+    "stride": 2,
+    "stream": "0QAEAgQCBAAAAAA=",
+    "expected": "AAABAAAAAQAAAAEA"
+  },
+  "positions_f32": {
+    "count": 3,
+    "stride": 12,
+    "filter": "NONE",
+    "stream": "oAAAATwAAAD//wE8AAAAfn0AAAEMAAAA/wEMAAAAfgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+    "expected": "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"
+  },
+  "triangles_u32": {
+    "count": 6,
+    "stride": 4,
+    "stream": "4fAAAHaHVmd4qYZliWiYAWkAAA==",
+    "expected": "AAAAAAEAAAACAAAAAAAAAAIAAAADAAAA"
+  }
+}

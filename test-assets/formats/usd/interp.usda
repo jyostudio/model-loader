@@ -1,0 +1,15 @@
+#usda 1.0
+(
+    defaultPrim = "M"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Mesh "M"
+{
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0,1,2,3]
+    point3f[] points = [(0,0,0),(1,0,0),(1,1,0),(0,1,0)]
+    texCoord2f[] primvars:st = [(0,0),(1,0),(1,1),(0,1)]
+    color3f[] primvars:displayColor = [(1,0,0),(0,1,0),(0,0,1),(1,1,0)]
+    uniform token subdivisionScheme = "none"
+}

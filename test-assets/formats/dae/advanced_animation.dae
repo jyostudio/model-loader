@@ -1,0 +1,175 @@
+<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <created>2026-01-01T00:00:00Z</created>
+    <modified>2026-01-01T00:00:00Z</modified>
+    <unit name="meter" meter="1"/>
+    <up_axis>Y_UP</up_axis>
+  </asset>
+  <library_cameras>
+    <camera id="cam1" name="MainCamera">
+      <optics>
+        <technique_common>
+          <perspective>
+            <xfov sid="xfov">60</xfov>
+            <aspect_ratio>1.5</aspect_ratio>
+            <znear sid="znear">0.1</znear>
+            <zfar sid="zfar">100</zfar>
+          </perspective>
+        </technique_common>
+      </optics>
+    </camera>
+  </library_cameras>
+  <library_lights>
+    <light id="light1" name="KeyLight">
+      <technique_common>
+        <point>
+          <color sid="color">1 1 1</color>
+          <constant_attenuation>1</constant_attenuation>
+          <linear_attenuation>0</linear_attenuation>
+          <quadratic_attenuation>0</quadratic_attenuation>
+        </point>
+      </technique_common>
+    </light>
+  </library_lights>
+  <library_geometries>
+    <geometry id="g" name="Tri">
+      <mesh>
+        <source id="p">
+          <float_array id="pa" count="9">0 0 0 1 0 0 0 1 0</float_array>
+          <technique_common>
+            <accessor source="#pa" count="3" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+        <triangles count="1"><input semantic="VERTEX" source="#v" offset="0"/><p>0 1 2</p></triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_animations>
+    <animation id="mainAnim" name="MainClip">
+      <source id="time2">
+        <float_array id="time2a" count="2">0 2</float_array>
+        <technique_common><accessor source="#time2a" count="2" stride="1"><param name="TIME" type="float"/></accessor></technique_common>
+      </source>
+      <source id="moverLoc">
+        <float_array id="moverLoca" count="6">0 1 0 0 3 0</float_array>
+        <technique_common><accessor source="#moverLoca" count="2" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>
+      </source>
+      <source id="shearMat">
+        <float_array id="shearMata" count="32">1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 1 0 0 0 0 1 0 0 0.5 0 1 0 0 0 0 1</float_array>
+        <technique_common><accessor source="#shearMata" count="2" stride="16"><param name="TRANSFORM" type="float4x4"/></accessor></technique_common>
+      </source>
+      <source id="skewLoc">
+        <float_array id="skewLoca" count="6">0 0 0 0 2 0</float_array>
+        <technique_common><accessor source="#skewLoca" count="2" stride="3"><param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/></accessor></technique_common>
+      </source>
+      <source id="camXfov">
+        <float_array id="camXfova" count="2">60 90</float_array>
+        <technique_common><accessor source="#camXfova" count="2" stride="1"><param name="ANGLE" type="float"/></accessor></technique_common>
+      </source>
+      <source id="camZnear">
+        <float_array id="camZneara" count="2">0.1 0.5</float_array>
+        <technique_common><accessor source="#camZneara" count="2" stride="1"><param name="DISTANCE" type="float"/></accessor></technique_common>
+      </source>
+      <source id="camYfov">
+        <float_array id="camYfova" count="2">40 60</float_array>
+        <technique_common><accessor source="#camYfova" count="2" stride="1"><param name="ANGLE" type="float"/></accessor></technique_common>
+      </source>
+      <source id="camYfovOut">
+        <float_array id="camYfovOuta" count="4">0.6666666667 50 2 60</float_array>
+        <technique_common><accessor source="#camYfovOuta" count="2" stride="2"><param name="TIME" type="float"/><param name="VALUE" type="float"/></accessor></technique_common>
+      </source>
+      <source id="camYfovIn">
+        <float_array id="camYfovIna" count="4">0 40 1.3333333333 50</float_array>
+        <technique_common><accessor source="#camYfovIna" count="2" stride="2"><param name="TIME" type="float"/><param name="VALUE" type="float"/></accessor></technique_common>
+      </source>
+      <source id="lightColor">
+        <float_array id="lightColora" count="6">1 1 1 0 0 1</float_array>
+        <technique_common><accessor source="#lightColora" count="2" stride="3"><param name="R" type="float"/><param name="G" type="float"/><param name="B" type="float"/></accessor></technique_common>
+      </source>
+      <source id="lightIntensity">
+        <float_array id="lightIntensitya" count="2">1 5</float_array>
+        <technique_common><accessor source="#lightIntensitya" count="2" stride="1"><param name="INTENSITY" type="float"/></accessor></technique_common>
+      </source>
+      <source id="stepInterp">
+        <IDREF_array id="stepInterpa" count="1">STEP</IDREF_array>
+        <technique_common><accessor source="#stepInterpa" count="1" stride="1"><param name="INTERPOLATION" type="IDREF"/></accessor></technique_common>
+      </source>
+      <source id="bezierInterp">
+        <IDREF_array id="bezierInterpa" count="1">BEZIER</IDREF_array>
+        <technique_common><accessor source="#bezierInterpa" count="1" stride="1"><param name="INTERPOLATION" type="IDREF"/></accessor></technique_common>
+      </source>
+      <sampler id="sMover">
+        <input semantic="INPUT" source="#time2"/>
+        <input semantic="OUTPUT" source="#moverLoc"/>
+      </sampler>
+      <sampler id="sShear">
+        <input semantic="INPUT" source="#time2"/>
+        <input semantic="OUTPUT" source="#shearMat"/>
+      </sampler>
+      <sampler id="sSkewLoc">
+        <input semantic="INPUT" source="#time2"/>
+        <input semantic="OUTPUT" source="#skewLoc"/>
+      </sampler>
+      <sampler id="sCamXfov">
+        <input semantic="INPUT" source="#time2"/>
+        <input semantic="OUTPUT" source="#camXfov"/>
+      </sampler>
+      <sampler id="sCamZnear">
+        <input semantic="INPUT" source="#time2"/>
+        <input semantic="OUTPUT" source="#camZnear"/>
+        <input semantic="INTERPOLATION" source="#stepInterp"/>
+      </sampler>
+      <sampler id="sCamYfov">
+        <input semantic="INPUT" source="#time2"/>
+        <input semantic="OUTPUT" source="#camYfov"/>
+        <input semantic="IN_TANGENT" source="#camYfovIn"/>
+        <input semantic="OUT_TANGENT" source="#camYfovOut"/>
+        <input semantic="INTERPOLATION" source="#bezierInterp"/>
+      </sampler>
+      <sampler id="sLightColor">
+        <input semantic="INPUT" source="#time2"/>
+        <input semantic="OUTPUT" source="#lightColor"/>
+      </sampler>
+      <sampler id="sLightIntensity">
+        <input semantic="INPUT" source="#time2"/>
+        <input semantic="OUTPUT" source="#lightIntensity"/>
+      </sampler>
+      <channel source="#sMover" target="mover/location"/>
+      <channel source="#sShear" target="shearNode/mat"/>
+      <channel source="#sSkewLoc" target="skewNode/loc"/>
+      <channel source="#sCamXfov" target="cam1/perspective/xfov"/>
+      <channel source="#sCamZnear" target="cam1/perspective/znear"/>
+      <channel source="#sCamYfov" target="cam1/perspective/yfov"/>
+      <channel source="#sLightColor" target="light1/point/color"/>
+      <channel source="#sLightIntensity" target="light1/point/intensity"/>
+    </animation>
+  </library_animations>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="mover" name="Mover">
+        <translate sid="location">0 0 0</translate>
+      </node>
+      <node id="shearNode" name="ShearNode">
+        <matrix sid="mat">1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>
+      </node>
+      <node id="skewNode" name="SkewNode">
+        <translate sid="loc">0 0 0</translate>
+        <skew sid="sk">30 0 1 0 1 0 0</skew>
+      </node>
+      <node id="camNode" name="CamNode">
+        <instance_camera url="#cam1"/>
+      </node>
+      <node id="lightNode" name="LightNode">
+        <instance_light url="#light1"/>
+      </node>
+      <node id="splash" name="Splash">
+        <instance_geometry url="#g"/>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>

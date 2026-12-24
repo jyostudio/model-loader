@@ -1,5 +1,5 @@
-export { Vector2, Vector3, Vector4, BoundingBox } from "@jyostudio/geometry";
-export * from "./common";
-export * from "./mtl";
-export * from "./obj";
-export * from "./fbx";
+export { Vector2, Vector3, Vector4, Matrix, Quaternion, BoundingBox } from "@jyostudio/math";
+export * from "./core/index.js";
+export * from "./utils/index.js";
+export * from "./formats/index.js";
+export * from "./loader.js";

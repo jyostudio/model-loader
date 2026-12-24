@@ -3,10 +3,13 @@
         "typedoc-github-theme"
     ],
     "entryPoints": [
-        "./src/index.d.ts"
+        "./src/index.ts"
     ],
+    "tsconfig": "./tsconfig.json",
     "out": "./docs",
     "lang": "zh",
+    "excludePrivate": true,
+    "excludeInternal": true,
     "hideGenerator": true,
     "disableSources": true
 }

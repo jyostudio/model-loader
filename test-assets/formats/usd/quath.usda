@@ -1,0 +1,20 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "Root"
+{
+    quath qh = (0.9, 0.1, 0.2, 0.3)
+    quath[] qhs = [(0.9, 0.1, 0.2, 0.3), (1, 0, 0, 0)]
+    quath xformOp:orient = (0.9, 0.1, 0.2, 0.3)
+    uniform token[] xformOpOrder = ["xformOp:orient"]
+    def Mesh "Tri"
+    {
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+        point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        uniform token subdivisionScheme = "none"
+    }
+}

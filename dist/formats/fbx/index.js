@@ -1,0 +1,2 @@
+import"../../chunk-MNVTGE2D.js";import{a}from"../../chunk-RNS44SMD.js";import"../../chunk-VLWA24QJ.js";import"../../chunk-34UCURE3.js";import"../../chunk-E4KHY62I.js";import"../../chunk-KI5TWSBG.js";import"../../chunk-HZLGE6K4.js";import"../../chunk-YLOCAX4L.js";import"../../chunk-E3UPRZ5T.js";import"../../chunk-PJD3INL2.js";import"../../chunk-WDPOE5VZ.js";import"../../chunk-VN5P4RQZ.js";import"../../chunk-UBMVTSTC.js";import"../../chunk-MWFIF2BN.js";import"../../chunk-ILBJX7XR.js";export{a as FBXLoader};
+//# sourceMappingURL=index.js.map
