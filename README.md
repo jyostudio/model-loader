@@ -181,6 +181,7 @@ interface Model {
 - `face.vertexIndices` / `textureIndices` / `normalIndices` / `tangentIndices` / `colorIndices`：`Uint32Array`；缺失图层为空数组或 `undefined`，不会保留空的 `Float32Array`。
 - 面可以保留多边形（如 PLY/DAE/USD/OBJ），需要三角网格时由加载器或后续处理阶段三角化；`Face.material` 引用 `model.materials` 的键。
 - 纹理数据位于 `Material` 的 `TextureMap` 字段（`diffuseMap`、`normalMap` 等）；`load()` 或内存 `resources` 成功获取外部图片时提供 `externalContent` / `embeddedContent` 字节。
+- glTF 的 `load()` 在环境同时提供 `createImageBitmap`、`OffscreenCanvas` 与 `Blob` 且 `decodeImages !== false` 时，用原生异步路径解码 PNG/JPEG/WebP/GIF/BMP 并复用 `ImageData` 像素缓冲；KTX2/SVG、单张原生解码失败以及缺少任一能力的 Node/Worker 会自动回退同步 JS 解码，同步 `parse()` 与像素预算语义保持不变。
 - 场景层级与矩阵：`SceneNode.worldTransform` / `localTransform` 使用行向量约定；静态实例的变换已烘焙进顶点、法线和切线；蒙皮网格保持绑定空间并在 `mesh.skin` / `SceneNode.worldTransform` 中描述。
 - 坐标约定：新格式（glTF、STL、PLY、3MF、DAE、3DS、STEP、IGES、USD）默认保留源坐标与绕序，不做隐式单位换算或轴交换；原始单位、上轴、版本、警告与限制记录在 `model.metadata`。旧 FBX 加载器保留既有轴/单位校正行为。
 - 矩阵约定：**行主序**数组、**行向量**，平移位于索引 `12/13/14`，满足 `p' = p * M`、层级 `world = local * parent`；详情见 `src/README.md`。
@@ -208,7 +209,7 @@ const nodeTransform = sampler.sampleNode(nodeIndex, timeSeconds, true); // Matri
 const weight = sampler.sampleMorphWeight(clip.morphWeightTracks![0], timeSeconds, true);
 ```
 
-- glTF 输出 `clip.boneTracks` / `clip.nodeTracks`（`LINEAR`、`STEP`、`CUBICSPLINE` 原样求值，含切线）与 `morphWeightTracks[].channelData`，同时保留 `keyframes` / `nodeKeyframes` 兼容旧消费者。
+- glTF 输出 `clip.boneTracks` / `clip.nodeTracks`（`LINEAR`、`STEP`、`CUBICSPLINE` 原样求值，含切线）与 `morphWeightTracks[].channelData`，同时保留 `keyframes` / `nodeKeyframes` 兼容旧消费者；glTF/DAE/3DS 的兼容关键帧字段改为惰性烘焙，首次读取时才生成，使用精确轨道采样不会触发。
 - `mesh.skin` 使用扁平的 `jointOffsets` + `jointIndices` + `jointWeights`；`mesh.skin.joints` 与 `model.skinningData` 的全局骨骼槽位一一对应，同一关节节点在不同 skin 下若绑定矩阵不同会分配独立槽位。
 - `AnimationSampler.sample` 返回池化 `Matrix`；下一次采样会复用这些对象，需要长期保存时请自行复制。
 

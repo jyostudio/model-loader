@@ -1,4 +1,3 @@
-import { Vector3, Vector4 } from "@jyostudio/math";
 import {
     type Connectivity,
     type Curve,
@@ -111,6 +110,20 @@ function resolveRelativeUrl(base: string, relative: string): string {
 }
 
 /**
+ * 解析 v/vt/vn 数值字段；只有非法值才拼接错误上下文，合法路径不产生上下文字符串。
+ * 失败时委托 parseNumber 生成与旧实现完全相同的错误消息。
+ * @param token 待解析 token。
+ * @param keyword 当前 OBJ 关键字（v/vt/vn）。
+ * @param suffix 错误消息中的分量名。
+ * @returns 解析得到的有限数值。
+ */
+function parseNumberField(token: string | undefined, keyword: string, suffix: string): number {
+    const value = token === undefined ? NaN : Number(token);
+    if (!Number.isFinite(value)) return parseNumber(token, `OBJ "${keyword}" ${suffix}`);
+    return value;
+}
+
+/**
  * OBJ 文件加载器。
  * @class
  */
@@ -171,14 +184,14 @@ export class OBJLoader {
      */
     public parse(content: string): Model {
             // 处理行连接符
-            content = content.replace(/\\\r?\n/g, " ");
+            if (content.includes("\\")) content = content.replace(/\\\r?\n/g, " ");
 
-            const vertices: Vector4[] = [];
-            const textureCoordinates: Vector3[] = [];
+            const vertices: Array<{ x: number; y: number; z: number; w: number }> = [];
+            const textureCoordinates: Array<{ x: number; y: number; z: number }> = [];
             const textureCoordinateW: number[] = [];
             let hasTextureCoordinateW = false;
-            const normals: Vector3[] = [];
-            const parameterVertices: Vector4[] = [];
+            const normals: Array<{ x: number; y: number; z: number }> = [];
+            const parameterVertices: Array<{ x: number; y: number; z: number; w: number }> = [];
             const vertexColors: ([number, number, number] | null)[] = [];
             let hasVertexColors = false;
 
@@ -296,7 +309,8 @@ export class OBJLoader {
                 const tokens = tokenizeLine(line);
                 if (tokens.length === 0) continue;
                 const keyword = tokens[0];
-                const context = `OBJ "${keyword}"`;
+                // v/vt/vn 在合法路径上不需要行级上下文；出错时由 parseNumberField 按原格式拼接。
+                const context = keyword === "v" || keyword === "vt" || keyword === "vn" ? "" : `OBJ "${keyword}"`;
 
                 switch (keyword) {
                     case "mtllib":
@@ -317,55 +331,55 @@ export class OBJLoader {
                         model.traceObject = restOfLine(tokens, 1);
                         break;
                     case "v": {
-                        const x = parseNumber(tokens[1], `${context} x`);
-                        const y = parseNumber(tokens[2], `${context} y`);
-                        const z = parseNumber(tokens[3], `${context} z`);
+                        const x = parseNumberField(tokens[1], keyword, "x");
+                        const y = parseNumberField(tokens[2], keyword, "y");
+                        const z = parseNumberField(tokens[3], keyword, "z");
                         let w = 1.0;
                         let color: [number, number, number] | null = null;
                         if (tokens.length >= 8) {
                             // v x y z w r g b
-                            w = parseNumber(tokens[4], `${context} w`);
+                            w = parseNumberField(tokens[4], keyword, "w");
                             color = [
-                                parseNumber(tokens[5], `${context} r`),
-                                parseNumber(tokens[6], `${context} g`),
-                                parseNumber(tokens[7], `${context} b`)
+                                parseNumberField(tokens[5], keyword, "r"),
+                                parseNumberField(tokens[6], keyword, "g"),
+                                parseNumberField(tokens[7], keyword, "b")
                             ];
                         } else if (tokens.length === 7) {
                             // v x y z r g b
                             color = [
-                                parseNumber(tokens[4], `${context} r`),
-                                parseNumber(tokens[5], `${context} g`),
-                                parseNumber(tokens[6], `${context} b`)
+                                parseNumberField(tokens[4], keyword, "r"),
+                                parseNumberField(tokens[5], keyword, "g"),
+                                parseNumberField(tokens[6], keyword, "b")
                             ];
                         } else if (tokens.length >= 5) {
                             w = parseOptionalNumber(tokens[4], 1.0);
                         }
-                        vertices.push(new Vector4(x, y, z, w));
+                        vertices.push({ x, y, z, w });
                         vertexColors.push(color);
                         if (color) hasVertexColors = true;
                         break;
                     }
                     case "vt": {
-                        const u = parseNumber(tokens[1], `${context} u`);
+                        const u = parseNumberField(tokens[1], keyword, "u");
                         const v = parseOptionalNumber(tokens[2], 0);
                         const w = parseOptionalNumber(tokens[3], 0);
                         if (tokens.length > 3) hasTextureCoordinateW = true;
-                        textureCoordinates.push(new Vector3(u, v, w));
+                        textureCoordinates.push({ x: u, y: v, z: w });
                         textureCoordinateW.push(w);
                         break;
                     }
                     case "vn":
-                        normals.push(new Vector3(
-                            parseNumber(tokens[1], `${context} x`),
-                            parseNumber(tokens[2], `${context} y`),
-                            parseNumber(tokens[3], `${context} z`)
-                        ));
+                        normals.push({
+                            x: parseNumberField(tokens[1], keyword, "x"),
+                            y: parseNumberField(tokens[2], keyword, "y"),
+                            z: parseNumberField(tokens[3], keyword, "z")
+                        });
                         break;
                     case "vp": {
                         const u = parseNumber(tokens[1], `${context} u`);
                         const v = parseOptionalNumber(tokens[2], 0);
                         const w = parseOptionalNumber(tokens[3], 0);
-                        parameterVertices.push(new Vector4(u, v, w, 1.0));
+                        parameterVertices.push({ x: u, y: v, z: w, w: 1.0 });
                         break;
                     }
                     case "s": {
@@ -605,13 +619,30 @@ export class OBJLoader {
                             dissolveInterpolation: currentDissolveInterpolation
                         };
                         for (let i = 1; i < tokens.length; i++) {
-                            const parts = tokens[i].split("/");
-                            face.vertexIndices.push(parseIndex(parts[0], vertices.length, `${context} vertex`));
-                            if (parts.length > 1 && parts[1].length > 0) {
-                                face.textureIndices.push(parseIndex(parts[1], textureCoordinates.length, `${context} texture`));
+                            const corner = tokens[i];
+                            const slash1 = corner.indexOf("/");
+                            if (slash1 < 0) {
+                                face.vertexIndices.push(parseIndex(corner, vertices.length, `${context} vertex`));
+                                continue;
                             }
-                            if (parts.length > 2 && parts[2].length > 0) {
-                                face.normalIndices.push(parseIndex(parts[2], normals.length, `${context} normal`));
+                            face.vertexIndices.push(parseIndex(corner.slice(0, slash1), vertices.length, `${context} vertex`));
+                            const textureStart = slash1 + 1;
+                            const slash2 = corner.indexOf("/", textureStart);
+                            const textureEnd = slash2 < 0 ? corner.length : slash2;
+                            if (textureEnd > textureStart) {
+                                face.textureIndices.push(parseIndex(
+                                    corner.slice(textureStart, textureEnd), textureCoordinates.length, `${context} texture`
+                                ));
+                            }
+                            if (slash2 >= 0) {
+                                const normalStart = slash2 + 1;
+                                const slash3 = corner.indexOf("/", normalStart);
+                                const normalEnd = slash3 < 0 ? corner.length : slash3;
+                                if (normalEnd > normalStart) {
+                                    face.normalIndices.push(parseIndex(
+                                        corner.slice(normalStart, normalEnd), normals.length, `${context} normal`
+                                    ));
+                                }
                             }
                         }
                         if (face.vertexIndices.length < 3) {
@@ -674,17 +705,14 @@ export class OBJLoader {
                 const normalMapper = makeMapper(normals.length, "法线");
                 const paramMapper = makeMapper(parameterVertices.length, "参数顶点");
 
-                const faces: any[] = section.faces.map(face => {
-                    const newFace: any = {
-                        ...face,
-                        vertexIndices: face.vertexIndices.map((i: number) => vertexMapper.map(i)),
-                        textureIndices: (face.textureIndices || []).map((i: number) => uvMapper.map(i)),
-                        normalIndices: (face.normalIndices || []).map((i: number) => normalMapper.map(i)),
-                        tangentIndices: []
-                    };
-                    if (hasVertexColors) newFace.colorIndices = newFace.vertexIndices.slice();
-                    return newFace;
-                });
+                const faces: any[] = section.faces;
+                for (const face of faces) {
+                    face.vertexIndices = face.vertexIndices.map((i: number) => vertexMapper.map(i));
+                    face.textureIndices = (face.textureIndices || []).map((i: number) => uvMapper.map(i));
+                    face.normalIndices = (face.normalIndices || []).map((i: number) => normalMapper.map(i));
+                    face.tangentIndices = [];
+                    if (hasVertexColors) face.colorIndices = face.vertexIndices.slice();
+                }
 
                 const mappedPoints = section.points.map(point => point.map(i => vertexMapper.map(i)));
                 const mappedLines = section.lines.map(line => line.map(i => vertexMapper.map(i)));
@@ -737,7 +765,7 @@ export class OBJLoader {
                 if (hasVertexColors) {
                     mesh.colors = vertexMapper.used.map(i => {
                         const c = vertexColors[i] || [1, 1, 1];
-                        return new Vector3(c[0], c[1], c[2]);
+                        return { x: c[0], y: c[1], z: c[2] };
                     });
                 }
                 model.meshes.push(mesh);
@@ -759,8 +787,8 @@ export class OBJLoader {
                 CurveUtils.tessellateCurves(mesh);
                 CurveUtils.tessellateSurfaces(mesh);
                 MeshUtils.triangulate(mesh);
-                MeshUtils.calculateNormals(mesh);
-                MeshUtils.calculateTangents(mesh);
+                MeshUtils.calculateNormals(mesh, true);
+                MeshUtils.calculateTangents(mesh, true);
             }
             model = toTypedArrays(model);
             Object.defineProperty(model, PROCESSED_SYMBOL, {

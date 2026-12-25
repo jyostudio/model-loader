@@ -811,6 +811,104 @@ function aabb(tri: WorkTri, positions: Vec3[]): [Vec3, Vec3] {
 }
 
 /**
+ * 精确检查网格顶点坐标是否存在重复值。使用与顶点去重相同的规范化语义：
+ * 任意 NaN 视为相同，-0 与 +0 相同，其余 Float32 数值按位比较。
+ * @param vertices 交错 xyzw 顶点缓冲。
+ * @param vertexCount 顶点数量。
+ */
+function hasDuplicateWeldPositions(vertices: Float32Array, vertexCount: number): boolean {
+    const bits = new Uint32Array(vertices.buffer, vertices.byteOffset, vertexCount * 4);
+    const buckets = new Map<number, number[]>();
+    for (let i = 0; i < vertexCount; i++) {
+        const o = i * 4;
+        let bx = bits[o];
+        let by = bits[o + 1];
+        let bz = bits[o + 2];
+        if (bx === 0x80000000) bx = 0;
+        if (by === 0x80000000) by = 0;
+        if (bz === 0x80000000) bz = 0;
+        if ((bx & 0x7fffffff) > 0x7f800000) bx = 0x7fc00000;
+        if ((by & 0x7fffffff) > 0x7f800000) by = 0x7fc00000;
+        if ((bz & 0x7fffffff) > 0x7f800000) bz = 0x7fc00000;
+        let hash = 0x811c9dc5;
+        hash = Math.imul(hash ^ bx, 0x01000193);
+        hash = Math.imul(hash ^ by, 0x01000193);
+        hash = Math.imul(hash ^ bz, 0x01000193);
+        hash ^= hash >>> 16;
+        const bucket = buckets.get(hash);
+        if (bucket) {
+            for (const candidate of bucket) {
+                const p = candidate * 4;
+                let px = bits[p], py = bits[p + 1], pz = bits[p + 2];
+                if (px === 0x80000000) px = 0;
+                if (py === 0x80000000) py = 0;
+                if (pz === 0x80000000) pz = 0;
+                if ((px & 0x7fffffff) > 0x7f800000) px = 0x7fc00000;
+                if ((py & 0x7fffffff) > 0x7f800000) py = 0x7fc00000;
+                if ((pz & 0x7fffffff) > 0x7f800000) pz = 0x7fc00000;
+                if (px === bx && py === by && pz === bz) return true;
+            }
+            bucket.push(i);
+        } else {
+            buckets.set(hash, [i]);
+        }
+    }
+    return false;
+}
+
+/**
+ * 判断 Tessellated 网格是否满足默认拓扑参数下的“确认无改动”条件。
+ * 该检查只读原网格，不构造 WorkMesh；任何不确定情况都返回 null 并回退完整修复。
+ * @param mesh 待检查网格。
+ * @param options 当前修复选项。
+ * @param diagonal 包围盒对角线尺度。
+ * @returns 三角形数量与自交跳过计数；不能证明无改动时返回 null。
+ */
+function tessellatedNoopInfo(mesh: Mesh, options: StepTopologyOptions, diagonal: number): {
+    /** 原始三角形数量。 */
+    triangles: number;
+    /** 本次因超过自交检测上限而跳过的计数。 */
+    detectionSkipped: number;
+} | null {
+    const sourceType = String((mesh as any).__stepSourceType ?? "");
+    if (!/^(?:COMPLEX_)?(?:TESSELLATED|TRIANGULATED)_/.test(sourceType) || mesh.type !== GeometryType.Mesh) return null;
+    if (options.weld === false || (options.weldTolerance !== undefined && options.weldTolerance !== 0)) return null;
+    if (options.removeDegenerate === false) return null;
+    if (options.removeDuplicateFaces === true || options.repairTJunctions !== false ||
+        options.splitNonManifoldEdges === true || options.orientFaces === true) return null;
+    if (mesh.faces.length === 0) {
+        return options.detectSelfIntersections === false ? { triangles: 0, detectionSkipped: 0 } : null;
+    }
+    const maxTris = defaultValue(options.maxSelfIntersectionTriangles, 4000);
+    const detectionSkipped = options.detectSelfIntersections !== false && mesh.faces.length > maxTris ? 1 : 0;
+    if (options.detectSelfIntersections !== false && detectionSkipped === 0) return null;
+    if (mesh.vertices.length % 4 !== 0) return null;
+    const vertexCount = mesh.vertices.length / 4;
+    if (hasDuplicateWeldPositions(mesh.vertices, vertexCount)) return null;
+    const areaEps = Math.max(1e-24, diagonal * diagonal * 1e-14);
+    for (const face of mesh.faces) {
+        const vi = face.vertexIndices;
+        if (!(vi instanceof Uint32Array) || vi.length !== 3 ||
+            !(face.textureIndices instanceof Uint32Array) ||
+            !(face.normalIndices instanceof Uint32Array) ||
+            !(face.tangentIndices instanceof Uint32Array) ||
+            (face.colorIndices !== undefined && !(face.colorIndices instanceof Uint32Array))) return null;
+        const a = vi[0], b = vi[1], c = vi[2];
+        if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) ||
+            a < 0 || b < 0 || c < 0 || a >= vertexCount || b >= vertexCount || c >= vertexCount ||
+            a === b || b === c || a === c) return null;
+        const ao = a * 4, bo = b * 4, co = c * 4;
+        const ax = mesh.vertices[ao], ay = mesh.vertices[ao + 1], az = mesh.vertices[ao + 2];
+        const ux = mesh.vertices[bo] - ax, uy = mesh.vertices[bo + 1] - ay, uz = mesh.vertices[bo + 2] - az;
+        const vx = mesh.vertices[co] - ax, vy = mesh.vertices[co + 1] - ay, vz = mesh.vertices[co + 2] - az;
+        const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
+        const area = 0.5 * Math.hypot(cx, cy, cz);
+        if (!(area > areaEps) || !Number.isFinite(area)) return null;
+    }
+    return { triangles: mesh.faces.length, detectionSkipped };
+}
+
+/**
  * 用 Möller–Trumbore 算法测试线段 o + t·e（t∈(eps, 1-eps)）是否严格穿过三角形内部（重心坐标严格在内部）。
  * @param o 线段起点。
  * @param e 线段方向向量。
@@ -866,8 +964,7 @@ function trisIntersectStrict(A: WorkTri, B: WorkTri, positions: Vec3[], eps: num
  * @param scale 容差尺度。
  * @param maxPairs 允许的最大相交测试次数。
  */
-function findSelfIntersections(work: WorkMesh, scale: number, maxPairs = 500000): Array<[number, number]> {
-    const eps = Math.max(1e-9, scale * 1e-7);
+function findSelfIntersectionsBruteForce(work: WorkMesh, eps: number, maxPairs: number): Array<[number, number]> {
     const boxes = work.tris.map(t => aabb(t, work.positions));
     const pairs: Array<[number, number]> = [];
     let checks = 0;
@@ -885,6 +982,116 @@ function findSelfIntersections(work: WorkMesh, scale: number, maxPairs = 500000)
                 amax[2] < bmin[2] - eps || bmax[2] < amin[2] - eps) continue;
             if (++checks > maxPairs) return pairs;
             if (trisIntersectStrict(Ai, Aj, work.positions, eps)) pairs.push([i, j]);
+        }
+    }
+    return pairs;
+}
+
+/**
+ * 通过扩边 AABB 的均匀网格生成候选对，再按原有顺序执行严格自交测试。
+ * 候选按 j 升序测试，因此配对的 (i,j) 顺序、maxPairs 早停与旧全对循环一致。
+ * @param work 工作网格。
+ * @param scale 容差尺度。
+ * @param maxPairs 允许的相交测试次数。
+ */
+function findSelfIntersections(work: WorkMesh, scale: number, maxPairs = 500000): Array<[number, number]> {
+    const eps = Math.max(1e-9, scale * 1e-7);
+    const tris = work.tris;
+    const n = tris.length;
+    if (n < 16) return findSelfIntersectionsBruteForce(work, eps, maxPairs);
+    const positions = work.positions;
+    const boxes = new Float64Array(n * 6);
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let i = 0; i < n; i++) {
+        const tri = tris[i];
+        const a = positions[tri.v[0]], b = positions[tri.v[1]], c = positions[tri.v[2]];
+        if (!a || !b || !c) return findSelfIntersectionsBruteForce(work, eps, maxPairs);
+        const ax = a[0], ay = a[1], az = a[2];
+        const bx = b[0], by = b[1], bz = b[2];
+        const cx = c[0], cy = c[1], cz = c[2];
+        if (!Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(az) ||
+            !Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bz) ||
+            !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(cz)) {
+            return findSelfIntersectionsBruteForce(work, eps, maxPairs);
+        }
+        const x0 = Math.min(ax, bx, cx), x1 = Math.max(ax, bx, cx);
+        const y0 = Math.min(ay, by, cy), y1 = Math.max(ay, by, cy);
+        const z0 = Math.min(az, bz, cz), z1 = Math.max(az, bz, cz);
+        const o = i * 6;
+        boxes[o] = x0; boxes[o + 1] = y0; boxes[o + 2] = z0;
+        boxes[o + 3] = x1; boxes[o + 4] = y1; boxes[o + 5] = z1;
+        if (x0 < minX) minX = x0; if (x1 > maxX) maxX = x1;
+        if (y0 < minY) minY = y0; if (y1 > maxY) maxY = y1;
+        if (z0 < minZ) minZ = z0; if (z1 > maxZ) maxZ = z1;
+    }
+    const diagonal = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ);
+    if (!Number.isFinite(diagonal)) return findSelfIntersectionsBruteForce(work, eps, maxPairs);
+    const cell = Math.max(eps * 2, diagonal > 0 ? diagonal / Math.max(1, Math.cbrt(n)) : 1);
+    if (!(cell > 0) || !Number.isFinite(cell)) return findSelfIntersectionsBruteForce(work, eps, maxPairs);
+    const grid = new Map<string, number[]>();
+    const maxEntries = 64 * n + 1024;
+    let entries = 0;
+    for (let i = 0; i < n; i++) {
+        const o = i * 6;
+        const ix0 = Math.floor((boxes[o] - eps) / cell), ix1 = Math.floor((boxes[o + 3] + eps) / cell);
+        const iy0 = Math.floor((boxes[o + 1] - eps) / cell), iy1 = Math.floor((boxes[o + 4] + eps) / cell);
+        const iz0 = Math.floor((boxes[o + 2] - eps) / cell), iz1 = Math.floor((boxes[o + 5] + eps) / cell);
+        if (!Number.isFinite(ix0) || !Number.isFinite(ix1) || !Number.isFinite(iy0) || !Number.isFinite(iy1) ||
+            !Number.isFinite(iz0) || !Number.isFinite(iz1)) return findSelfIntersectionsBruteForce(work, eps, maxPairs);
+        const sx = ix1 - ix0 + 1, sy = iy1 - iy0 + 1, sz = iz1 - iz0 + 1;
+        if (!(sx > 0) || !(sy > 0) || !(sz > 0) || sx * sy * sz > maxEntries - entries) {
+            return findSelfIntersectionsBruteForce(work, eps, maxPairs);
+        }
+        entries += sx * sy * sz;
+        for (let ix = ix0; ix <= ix1; ix++) {
+            for (let iy = iy0; iy <= iy1; iy++) {
+                for (let iz = iz0; iz <= iz1; iz++) {
+                    const key = `${ix},${iy},${iz}`;
+                    let bucket = grid.get(key);
+                    if (!bucket) { bucket = []; grid.set(key, bucket); }
+                    bucket.push(i);
+                }
+            }
+        }
+    }
+    const pairs: Array<[number, number]> = [];
+    const stamp = new Int32Array(n);
+    const candidates: number[] = [];
+    let checks = 0;
+    for (let i = 0; i < n; i++) {
+        const o = i * 6;
+        const ix0 = Math.floor((boxes[o] - eps) / cell), ix1 = Math.floor((boxes[o + 3] + eps) / cell);
+        const iy0 = Math.floor((boxes[o + 1] - eps) / cell), iy1 = Math.floor((boxes[o + 4] + eps) / cell);
+        const iz0 = Math.floor((boxes[o + 2] - eps) / cell), iz1 = Math.floor((boxes[o + 5] + eps) / cell);
+        candidates.length = 0;
+        const mark = i + 1;
+        for (let ix = ix0; ix <= ix1; ix++) {
+            for (let iy = iy0; iy <= iy1; iy++) {
+                for (let iz = iz0; iz <= iz1; iz++) {
+                    const bucket = grid.get(`${ix},${iy},${iz}`);
+                    if (!bucket) continue;
+                    for (const j of bucket) {
+                        if (j <= i || stamp[j] === mark) continue;
+                        stamp[j] = mark;
+                        candidates.push(j);
+                    }
+                }
+            }
+        }
+        candidates.sort((a, b) => a - b);
+        const Ai = tris[i];
+        for (const j of candidates) {
+            const Aj = tris[j];
+            if (Ai.v[0] === Aj.v[0] || Ai.v[0] === Aj.v[1] || Ai.v[0] === Aj.v[2] ||
+                Ai.v[1] === Aj.v[0] || Ai.v[1] === Aj.v[1] || Ai.v[1] === Aj.v[2] ||
+                Ai.v[2] === Aj.v[0] || Ai.v[2] === Aj.v[1] || Ai.v[2] === Aj.v[2]) continue;
+            const p = j * 6;
+            if (boxes[o + 3] < boxes[p] - eps || boxes[p + 3] < boxes[o] - eps ||
+                boxes[o + 4] < boxes[p + 1] - eps || boxes[p + 4] < boxes[o + 1] - eps ||
+                boxes[o + 5] < boxes[p + 2] - eps || boxes[p + 5] < boxes[o + 2] - eps) continue;
+            if (++checks > maxPairs) return pairs;
+            if (trisIntersectStrict(Ai, Aj, positions, eps)) pairs.push([i, j]);
         }
     }
     return pairs;
@@ -1169,6 +1376,19 @@ export function repairStepMesh(mesh: Mesh, options: StepTopologyOptions = {}, st
         return mesh;
     }
     const diagonal = meshDiagonal(mesh);
+    if (stats) {
+        const noop = tessellatedNoopInfo(mesh, options, diagonal);
+        if (noop) {
+            delete (mesh as any).__stepSourceType;
+            stats.meshesProcessed++;
+            stats.verticesBefore += mesh.vertices.length / 4;
+            stats.verticesAfter += mesh.vertices.length / 4;
+            stats.trianglesBefore += noop.triangles;
+            stats.trianglesAfter += noop.triangles;
+            stats.selfIntersectionDetectionSkipped += noop.detectionSkipped;
+            return mesh;
+        }
+    }
     const weldTolerance = options.weldTolerance !== undefined && Number.isFinite(options.weldTolerance) && options.weldTolerance >= 0
         ? options.weldTolerance : 0;
     const featureTolerance = weldTolerance > 0 ? weldTolerance : diagonal * 1e-7;

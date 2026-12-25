@@ -39,12 +39,14 @@ export declare class MeshUtils {
     /**
      * 计算网格的法线（缺失法线索引的面）。支持 Vector 数组与 xyzw TypedArray 顶点。
      * @param mesh 网格对象。
+     * @param plainOutput 是否以普通 `{x,y,z}` 对象写出（加载器内部用于直接转换 TypedArray；默认输出 Vector3）。
      */
-    static calculateNormals(mesh: any): void;
+    static calculateNormals(mesh: any, plainOutput?: boolean): void;
     /**
      * 计算网格的切线。
      * @param mesh 网格对象。
+     * @param plainOutput 是否以普通 `{x,y,z,w}` 对象写出（加载器内部用于直接转换 TypedArray；默认输出 Vector4）。
      */
-    static calculateTangents(mesh: any): void;
+    static calculateTangents(mesh: any, plainOutput?: boolean): void;
 }
 export default MeshUtils;

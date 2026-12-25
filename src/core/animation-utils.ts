@@ -1,5 +1,6 @@
 import { Vector3, Matrix, Quaternion } from "@jyostudio/math";
 import { MatrixPool, Vector3Pool, QuaternionPool } from "./pool";
+import { isKeyframesDerivedFromTracks } from "./lazy-property";
 
 /**
  * 表示一个骨骼的分解变换（缩放、旋转、平移）。
@@ -33,9 +34,9 @@ export type AnimationInterpolation = "LINEAR" | "STEP" | "CUBICSPLINE";
  * - rotation 通道为四元数 (x, y, z, w)，其余通道为 3 分量（或标量权重）。
  */
 export interface AnimationChannelData {
-    /** 关键帧时间数组，单位与动画片段时长一致。 */
+    /** 关键帧时间数组，单位与动画片段时长一致；可能直接复用输入 buffer 的只读视图，调用方不应原地修改。 */
     times: Float32Array;
-    /** 按关键帧顺序排列的通道分量；CUBICSPLINE 每帧按入切线、值、出切线排列。 */
+    /** 按关键帧顺序排列的通道分量；CUBICSPLINE 每帧按入切线、值、出切线排列；可能复用输入 buffer 的只读视图。 */
     values: Float32Array;
     /** 每个关键帧的分量数（旋转为 4，平移/缩放为 3，Morph 权重为 1）。 */
     componentCount: number;
@@ -265,6 +266,12 @@ export class AnimationSampler {
     /** 按骨骼索引组织的关键帧列表（已按时间排序） */
     private keyframesByBone: Map<number, Keyframe[]>;
 
+    /** 是否已从 `clip.keyframes` 建立旧式关键帧索引；按需建立，避免仅用精确轨道时触发惰性烘焙。 */
+    private keyframesIndexed: boolean = false;
+
+    /** `clip.keyframes` 是否由精确 `boneTracks` 派生（可由精确轨道完整替代）。 */
+    private readonly legacyKeyframesDerivedFromTracks: boolean;
+
     /** 按骨骼索引组织的、已校验的精确通道轨道（支持 STEP/CUBICSPLINE 原样求值） */
     private boneTracks: Map<number, CompiledChannelSet>;
 
@@ -307,6 +314,7 @@ export class AnimationSampler {
         this.clip = clip;
         this.boneCount = boneCount;
         this.keyframesByBone = new Map();
+        this.legacyKeyframesDerivedFromTracks = isKeyframesDerivedFromTracks(clip);
         this.boneTracks = new Map();
         this.nodeTracks = new Map();
         this.decomposedCache = new Map();
@@ -319,18 +327,7 @@ export class AnimationSampler {
         this.tempRotation = new Quaternion(0, 0, 0, 1);
         this.tempTranslation = new Vector3(0, 0, 0);
         
-        // 按骨骼索引组织关键帧
-        for (const keyframe of clip.keyframes ?? []) {
-            if (!this.keyframesByBone.has(keyframe.boneIndex)) {
-                this.keyframesByBone.set(keyframe.boneIndex, []);
-            }
-            this.keyframesByBone.get(keyframe.boneIndex)!.push(keyframe);
-        }
-        
-        // 对每个骨骼的关键帧按时间排序
-        for (const [boneIdx, keyframes] of this.keyframesByBone) {
-            keyframes.sort((a, b) => a.time - b.time);
-        }
+        // 旧式关键帧索引推迟到确实需要时再建立（见 getLegacyKeyframesForBone）。
         for (const track of clip.boneTracks ?? []) {
             this.boneTracks.set(track.boneIndex, compileChannelSet(track));
         }
@@ -368,13 +365,41 @@ export class AnimationSampler {
         // 对骨骼 0..boneCount-1 逐一采样；缺失关键帧的骨骼返回单位矩阵。
         for (let boneIdx = 0; boneIdx < this.boneCount; boneIdx++) {
             const track = this.boneTracks.get(boneIdx);
-            const transform = track
-                ? this.sampleChannelSet(track, t, loop)
-                : this.sampleBone(this.keyframesByBone.get(boneIdx) ?? [], t, loop);
+            let transform: Matrix;
+            if (track) {
+                transform = this.sampleChannelSet(track, t, loop);
+            } else if (this.legacyKeyframesDerivedFromTracks) {
+                transform = this.matrixPool.acquireIdentity();
+            } else {
+                transform = this.sampleBone(this.getLegacyKeyframesForBone(boneIdx), t, loop);
+            }
             result.set(boneIdx, transform);
         }
         
         return result;
+    }
+
+    /**
+     * 按需建立 `clip.keyframes` 的按骨骼索引（只触发一次惰性烘焙）。
+     * @param boneIdx 要读取关键帧列表的骨骼索引。
+     * @returns 该骨骼按时间排序的关键帧列表；不存在时为空数组。
+     */
+    private getLegacyKeyframesForBone(boneIdx: number): Keyframe[] {
+        if (!this.keyframesIndexed) {
+            this.keyframesIndexed = true;
+            for (const keyframe of this.clip.keyframes ?? []) {
+                let list = this.keyframesByBone.get(keyframe.boneIndex);
+                if (!list) {
+                    list = [];
+                    this.keyframesByBone.set(keyframe.boneIndex, list);
+                }
+                list.push(keyframe);
+            }
+            for (const keyframes of this.keyframesByBone.values()) {
+                keyframes.sort((a, b) => a.time - b.time);
+            }
+        }
+        return this.keyframesByBone.get(boneIdx) ?? [];
     }
 
     /**

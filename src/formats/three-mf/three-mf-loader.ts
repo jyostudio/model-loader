@@ -74,6 +74,12 @@ import {
 } from "./three-mf-slice.js";
 import { ThreeMFZipReader } from "./three-mf-zip.js";
 
+/**
+ * 3MF 结构 XML 不需要 text/content；通过公开重载之外的内部第二个参数启用 compact 解析。
+ * 公开的 parseXml 仍只有一个参数，默认行为不变。
+ */
+const parseXmlCompact: (source: string, compact: boolean) => XmlElement = parseXml;
+
 export type {
     ThreeMFKeyMaterial,
     ThreeMFKeyStoreConsumerInput,
@@ -1255,6 +1261,21 @@ function parseResourceIndex(raw: string | undefined, context: string, label: str
 }
 
 /**
+ * 供热路径先探测合法值：成功时返回与 parseResourceIndex 相同的结果，失败返回 undefined。
+ * 调用方在 undefined 时再调用 parseResourceIndex 以生成原有上下文和错误文本。
+ * @param raw 属性原值。
+ * @returns 合法索引，或 undefined。
+ */
+function tryParseResourceIndex(raw: string | undefined): number | undefined {
+    if (raw === undefined) return undefined;
+    const text = raw.trim();
+    if (!/^\d+$/.test(text)) return undefined;
+    const value = Number(text);
+    if (!Number.isSafeInteger(value) || value < 0 || value > 2147483647) return undefined;
+    return value;
+}
+
+/**
  * 解析十进制浮点属性，并校验其为有限值且可表示为 Float32。
  * @param raw 属性原始字符串。
  * @param context 错误上下文。
@@ -1274,6 +1295,21 @@ function parseFiniteNumber(raw: string | undefined, context: string, label: stri
     if (!Number.isFinite(Math.fround(value))) {
         fail(context, `属性 ${label} 超出 Float32 可表示范围: "${raw}"。`);
     }
+    return value;
+}
+
+/**
+ * 供热路径先探测合法值：成功时返回与 parseFiniteNumber 相同的结果，失败返回 undefined。
+ * 调用方在 undefined 时再调用 parseFiniteNumber 以生成原有上下文和错误文本。
+ * @param raw 属性原值。
+ * @returns 合法有限 float32 数，或 undefined。
+ */
+function tryParseFiniteNumber(raw: string | undefined): number | undefined {
+    if (raw === undefined) return undefined;
+    const text = raw.trim();
+    if (!NUMBER_PATTERN.test(text)) return undefined;
+    const value = Number(text);
+    if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value))) return undefined;
     return value;
 }
 
@@ -1471,7 +1507,7 @@ function readPartBytes(state: ParserState, partName: string): Uint8Array | undef
     const decrypted = state.secureContent.decryptPartIfEncrypted(actual);
     if (decrypted === null) return undefined;
     if (decrypted !== undefined) return decrypted;
-    return state.zip.read(actual);
+    return state.zip.readView(actual);
 }
 
 /**
@@ -1500,7 +1536,7 @@ function parseXmlPart(state: ParserState, partName: string): XmlElement {
         fail(`part "${partName}"`, `文本解码失败: ${describeError(error)}`);
     }
     try {
-        return parseXml(text!);
+        return parseXmlCompact(text!, true);
     } catch (error) {
         fail(`part "${partName}"`, `XML 解析失败: ${describeError(error)}`);
     }
@@ -1515,12 +1551,12 @@ function parseXmlPart(state: ParserState, partName: string): XmlElement {
 function parseRawXmlEntry(zip: ThreeMFZipReader, partName: string): XmlElement {
     let bytes: Uint8Array;
     try {
-        bytes = zip.read(partName);
+        bytes = zip.readView(partName);
     } catch (error) {
         fail(`part "${partName}"`, `读取 ZIP 条目失败: ${describeError(error)}`);
     }
     try {
-        return parseXml(decodeText(bytes));
+        return parseXmlCompact(decodeText(bytes), true);
     } catch (error) {
         fail(`part "${partName}"`, `XML 解析失败: ${describeError(error)}`);
     }
@@ -4865,31 +4901,42 @@ function parseMeshObject(
         fail(context, `三角形数 ${triangleCount} 超过单网格限制 ${LIMITS.maxTrianglesPerMesh}。`);
     }
 
-    const positions: number[] = new Array(vertexCount * 3);
+    const hasBeamLattice = beamLatticeElements.length === 1;
+    const beamPositions: number[] | undefined = hasBeamLattice ? new Array<number>(vertexCount * 3) : undefined;
+    const positions: Float32Array | number[] = beamPositions ?? new Float32Array(vertexCount * 3);
     for (let i = 0; i < vertexCount; i++) {
         const element = vertexElements[i];
-        const vc = `${context} vertex[${i}]`;
-        positions[i * 3] = parseFiniteNumber(attr(element, "x"), vc, "x");
-        positions[i * 3 + 1] = parseFiniteNumber(attr(element, "y"), vc, "y");
-        positions[i * 3 + 2] = parseFiniteNumber(attr(element, "z"), vc, "z");
+        let x = tryParseFiniteNumber(attr(element, "x"));
+        if (x === undefined) x = parseFiniteNumber(attr(element, "x"), `${context} vertex[${i}]`, "x");
+        positions[i * 3] = x;
+        let y = tryParseFiniteNumber(attr(element, "y"));
+        if (y === undefined) y = parseFiniteNumber(attr(element, "y"), `${context} vertex[${i}]`, "y");
+        positions[i * 3 + 1] = y;
+        let z = tryParseFiniteNumber(attr(element, "z"));
+        if (z === undefined) z = parseFiniteNumber(attr(element, "z"), `${context} vertex[${i}]`, "z");
+        positions[i * 3 + 2] = z;
     }
 
-    const indices: number[] = new Array(triangleCount * 3);
-    const specs: TrianglePropertySpec[] = new Array(triangleCount);
+    const beamIndices: number[] | undefined = hasBeamLattice ? new Array<number>(triangleCount * 3) : undefined;
+    const indices: Uint32Array | number[] = beamIndices ?? new Uint32Array(triangleCount * 3);
+    const specs = new Array<TrianglePropertySpec | undefined>(triangleCount);
+    let hasTrianglePropertyAttrs = false;
     for (let i = 0; i < triangleCount; i++) {
         const element = triangleElements[i];
-        const tc = `${context} triangle[${i}]`;
-        const triangleIndices: number[] = [];
-        for (const [label, attrName] of [["v1", "v1"], ["v2", "v2"], ["v3", "v3"]] as const) {
-            const index = parseResourceIndex(attr(element, attrName), tc, label);
-            if (index >= vertexCount) {
-                fail(tc, `${label} 顶点索引越界: ${index}（顶点数 ${vertexCount}）。`);
-            }
-            triangleIndices.push(index);
-        }
-        const [v1, v2, v3] = triangleIndices;
+        const rawV1 = attr(element, "v1");
+        let v1 = tryParseResourceIndex(rawV1);
+        if (v1 === undefined) v1 = parseResourceIndex(rawV1, `${context} triangle[${i}]`, "v1");
+        if (v1 >= vertexCount) fail(`${context} triangle[${i}]`, `v1 顶点索引越界: ${v1}（顶点数 ${vertexCount}）。`);
+        const rawV2 = attr(element, "v2");
+        let v2 = tryParseResourceIndex(rawV2);
+        if (v2 === undefined) v2 = parseResourceIndex(rawV2, `${context} triangle[${i}]`, "v2");
+        if (v2 >= vertexCount) fail(`${context} triangle[${i}]`, `v2 顶点索引越界: ${v2}（顶点数 ${vertexCount}）。`);
+        const rawV3 = attr(element, "v3");
+        let v3 = tryParseResourceIndex(rawV3);
+        if (v3 === undefined) v3 = parseResourceIndex(rawV3, `${context} triangle[${i}]`, "v3");
+        if (v3 >= vertexCount) fail(`${context} triangle[${i}]`, `v3 顶点索引越界: ${v3}（顶点数 ${vertexCount}）。`);
         if (v1 === v2 || v2 === v3 || v1 === v3) {
-            fail(tc, `三角形顶点索引必须互不相同：v1=${v1}, v2=${v2}, v3=${v3}。`);
+            fail(`${context} triangle[${i}]`, `三角形顶点索引必须互不相同：v1=${v1}, v2=${v2}, v3=${v3}。`);
         }
         indices[i * 3] = v1;
         indices[i * 3 + 1] = v2;
@@ -4898,27 +4945,33 @@ function parseMeshObject(
         const rawP1 = attr(element, "p1");
         const rawP2 = attr(element, "p2");
         const rawP3 = attr(element, "p3");
-        const spec: TrianglePropertySpec = {};
-        if (rawPid !== undefined) spec.pid = parseResourceId(rawPid, tc, "pid");
-        if (rawP1 !== undefined) spec.p1 = parseResourceIndex(rawP1, tc, "p1");
-        if (rawP2 !== undefined) spec.p2 = parseResourceIndex(rawP2, tc, "p2");
-        if (rawP3 !== undefined) spec.p3 = parseResourceIndex(rawP3, tc, "p3");
-        specs[i] = spec;
+        if (rawPid !== undefined || rawP1 !== undefined || rawP2 !== undefined || rawP3 !== undefined) {
+            hasTrianglePropertyAttrs = true;
+            const tc = `${context} triangle[${i}]`;
+            const spec: TrianglePropertySpec = {};
+            if (rawPid !== undefined) spec.pid = parseResourceId(rawPid, tc, "pid");
+            if (rawP1 !== undefined) spec.p1 = parseResourceIndex(rawP1, tc, "p1");
+            if (rawP2 !== undefined) spec.p2 = parseResourceIndex(rawP2, tc, "p2");
+            if (rawP3 !== undefined) spec.p3 = parseResourceIndex(rawP3, tc, "p3");
+            specs[i] = spec;
+        }
     }
 
     let beamLattice: BeamLatticeMetadata | undefined;
-    if (beamLatticeElements.length === 1) {
+    let hasBeamTriangles = false;
+    if (hasBeamLattice) {
         const beamResult = parseBeamLattice(
-            state, part, beamLatticeElements[0], positions, vertexCount, context, objectPid, objectPindex, objectId
+            state, part, beamLatticeElements[0], beamPositions!, vertexCount, context, objectPid, objectPindex, objectId
         );
         beamLattice = beamResult.metadata;
         beamLattice.objectId = objectId;
         beamLattice.objectName = objectName;
-        for (const value of beamResult.positions) positions.push(value);
+        for (const value of beamResult.positions) beamPositions!.push(value);
         for (const tri of beamResult.triangles) {
-            indices.push(tri.indices[0], tri.indices[1], tri.indices[2]);
+            beamIndices!.push(tri.indices[0], tri.indices[1], tri.indices[2]);
             specs.push(tri.spec);
         }
+        hasBeamTriangles = beamResult.triangles.length > 0;
     }
     const totalVertexCount = positions.length / 3;
     const totalTriangleCount = indices.length / 3;
@@ -4971,25 +5024,29 @@ function parseMeshObject(
         return group.entries?.[index];
     };
 
+    // 无对象默认属性、无逐面属性时，循环内所有三角面都会走 effectivePid === undefined 的空分支。
+    // beam 生成的三角形可能带 noProperty/属性绑定，保留循环以维持其原有语义。
+    const needsPropertyLoop = objectPid !== undefined || objectPindex !== undefined ||
+        hasTrianglePropertyAttrs || hasBeamTriangles;
+    if (needsPropertyLoop) {
     for (let i = 0; i < totalTriangleCount; i++) {
         const spec = specs[i];
         const face = mesh.faces[i];
-        const tc = `${context} triangle[${i}]`;
-        if (spec.noProperty) continue;
-        const effectivePid = spec.pid ?? objectPid;
-        const p1 = spec.p1 ?? objectPindex;
-        const hasAnyIndex = p1 !== undefined || spec.p2 !== undefined || spec.p3 !== undefined;
+        if (spec?.noProperty) continue;
+        const effectivePid = spec?.pid ?? objectPid;
+        const p1 = spec?.p1 ?? objectPindex;
+        const hasAnyIndex = p1 !== undefined || spec?.p2 !== undefined || spec?.p3 !== undefined;
         if (effectivePid === undefined) {
             if (hasAnyIndex) {
-                fail(tc, "指定了属性索引但没有 pid（object 也未定义 pid）。");
+                fail(`${context} triangle[${i}]`, "指定了属性索引但没有 pid（object 也未定义 pid）。");
             }
             continue;
         }
         if (p1 === undefined) {
-            fail(tc, `缺少属性索引 p1，且 object 未定义默认 pindex（pid=${effectivePid}）。`);
+            fail(`${context} triangle[${i}]`, `缺少属性索引 p1，且 object 未定义默认 pindex（pid=${effectivePid}）。`);
         }
-        let p2 = spec.p2;
-        let p3 = spec.p3;
+        let p2 = spec?.p2;
+        let p3 = spec?.p3;
         // Core 规范：p2 或 p3 缺省时，p1 适用于整个三角形。
         if (p2 === undefined || p3 === undefined) {
             p2 = p1;
@@ -5001,11 +5058,11 @@ function parseMeshObject(
                 state.unsupportedPropertyGroups.add(`${part.path}#${effectivePid}`);
                 continue;
             }
-            fail(tc, `引用的属性组 pid=${effectivePid} 不存在。`);
+            fail(`${context} triangle[${i}]`, `引用的属性组 pid=${effectivePid} 不存在。`);
         }
         for (const [label, value] of [["p1", p1], ["p2", p2], ["p3", p3]] as const) {
             if (value >= group.count) {
-                fail(tc, `${label} 属性索引越界: ${value}（组 pid=${effectivePid} 条目数 ${group.count}）。`);
+                fail(`${context} triangle[${i}]`, `${label} 属性索引越界: ${value}（组 pid=${effectivePid} 条目数 ${group.count}）。`);
             }
         }
         face.material = group.materialNames[p1];
@@ -5013,12 +5070,12 @@ function parseMeshObject(
             (group.kind === "multiproperties" && !group.multi!.entries[p1].texture &&
                 !group.multi!.entries[p2].texture && !group.multi!.entries[p3].texture)) {
             if (state.totalColorEntries + 3 > LIMITS.maxTotalColorEntries) {
-                fail(tc, `颜色条目总数超过限制 ${LIMITS.maxTotalColorEntries}。`);
+                fail(`${context} triangle[${i}]`, `颜色条目总数超过限制 ${LIMITS.maxTotalColorEntries}。`);
             }
             const base = colorRgb.length / 3;
             for (const propertyIndex of [p1, p2, p3]) {
                 const color = entryColor(group, propertyIndex);
-                if (!color) fail(tc, `属性组 pid=${effectivePid} 的条目 ${propertyIndex} 没有可输出的颜色。`);
+                if (!color) fail(`${context} triangle[${i}]`, `属性组 pid=${effectivePid} 的条目 ${propertyIndex} 没有可输出的颜色。`);
                 colorRgb.push(color.r, color.g, color.b);
                 colorAlpha.push(color.a);
             }
@@ -5040,7 +5097,7 @@ function parseMeshObject(
                 const ref = sameTexture ? texRefs[corner]! : first;
                 const ownerGroup = ref.ownerPart.groups.get(ref.groupId);
                 if (!ownerGroup || !ownerGroup.textureGroup) {
-                    fail(tc, `纹理层引用的 texture2dgroup id=${ref.groupId} 不可用。`);
+                    fail(`${context} triangle[${i}]`, `纹理层引用的 texture2dgroup id=${ref.groupId} 不可用。`);
                 }
                 const base = ensureGroupUvBase(ref.ownerPart, ownerGroup);
                 uvIndices.push(base + ref.texcoordIndex);
@@ -5053,6 +5110,7 @@ function parseMeshObject(
             const bakedMap = material?.diffuseMap as any;
             if (bakedMap?.baked === true) face.map = bakedMap.file;
         }
+    }
     }
 
     if (colorRgb.length > 0) {
@@ -5680,71 +5738,114 @@ function collectLeaves(
 function mergeBakedLeaves(leaves: LeafInstance[], name: string): Mesh {
     let vertexCount = 0;
     let colorCount = 0;
+    let uvCount = 0;
+    let faceCount = 0;
+    let lineCount = 0;
+    let pointCount = 0;
     let usesUvW = false;
     for (const leaf of leaves) {
         vertexCount += leaf.mesh.vertices.length / 4;
         if (leaf.mesh.colors) colorCount += leaf.mesh.colors.length / 3;
+        if (leaf.mesh.textureCoordinates) uvCount += Math.ceil(leaf.mesh.textureCoordinates.length / 2);
+        faceCount += leaf.mesh.faces.length;
+        lineCount += leaf.mesh.lines.length;
+        pointCount += leaf.mesh.points.length;
         if (leaf.mesh.textureCoordinateW) usesUvW = true;
     }
     if (colorCount > LIMITS.maxTotalColorEntries) {
         throw new Error(`ThreeMFLoader: 网格 "${name}" 展开后的颜色条目数 ${colorCount} 超过限制 ${LIMITS.maxTotalColorEntries}。`);
     }
     const vertices = new Float32Array(vertexCount * 4);
-    const colorRgb: number[] = [];
-    const colorAlpha: number[] = [];
-    const faces: Face[] = [];
-    const lines: number[][] = [];
-    const points: number[][] = [];
-    const uvData: number[] = [];
-    const uvWData: number[] = [];
+    const colorData = colorCount > 0 ? new Float32Array(colorCount * 3) : undefined;
+    const colorAlphaData = colorCount > 0 ? new Float32Array(colorCount) : undefined;
+    if (colorAlphaData) colorAlphaData.fill(1);
+    const uvData = uvCount > 0 ? new Float32Array(uvCount * 2) : undefined;
+    const uvWData = usesUvW && uvCount > 0 ? new Float32Array(uvCount) : undefined;
+    const faces = new Array<Face>(faceCount);
+    const lines = new Array<number[]>(lineCount);
+    const points = new Array<number[]>(pointCount);
+    // 每次合并使用独立的空数组，避免跨 build item 共享同一数组实例。
+    const emptyIndex = new Uint32Array(0);
     let vertexOffset = 0;
+    let colorCursor = 0;
+    let uvCursor = 0;
+    let faceCursor = 0;
+    let lineCursor = 0;
+    let pointCursor = 0;
 
     for (const leaf of leaves) {
-        const baked = cloneMesh(leaf.mesh);
+        let baked = leaf.mesh;
         if (!isIdentityMat4(leaf.world, 0)) {
+            baked = cloneMesh(leaf.mesh);
             transformMeshInPlace(baked, leaf.world);
         }
-        for (let i = 0; i < baked.vertices.length; i++) {
-            const value = baked.vertices[i];
+        const srcVertices = baked.vertices;
+        const vertexBase = vertexOffset * 4;
+        for (let i = 0; i < srcVertices.length; i++) {
+            const value = srcVertices[i];
             if (!Number.isFinite(value)) {
                 throw new Error(`ThreeMFLoader: 网格 "${name}" 变换后出现非有限坐标。`);
             }
-            vertices[vertexOffset * 4 + i] = value;
+            vertices[vertexBase + i] = value;
         }
         let colorBase = 0;
         if (baked.colors) {
-            colorBase = colorRgb.length / 3;
-            for (let i = 0; i < baked.colors.length; i += 3) {
-                colorRgb.push(baked.colors[i], baked.colors[i + 1], baked.colors[i + 2]);
-                colorAlpha.push(baked.colorAlphas ? baked.colorAlphas[i / 3] : 1);
+            colorBase = colorCursor;
+            const count = baked.colors.length / 3;
+            for (let j = 0; j < count; j++) {
+                const src = j * 3;
+                const dst = (colorCursor + j) * 3;
+                colorData![dst] = baked.colors[src];
+                colorData![dst + 1] = baked.colors[src + 1];
+                colorData![dst + 2] = baked.colors[src + 2];
+                colorAlphaData![colorCursor + j] = baked.colorAlphas ? baked.colorAlphas[j] : 1;
             }
+            colorCursor += count;
         }
-        const uvBase = uvData.length / 2;
+        const uvBase = uvCursor;
         if (baked.textureCoordinates) {
-            for (let i = 0; i < baked.textureCoordinates.length; i += 2) {
-                uvData.push(baked.textureCoordinates[i], baked.textureCoordinates[i + 1]);
+            const count = Math.ceil(baked.textureCoordinates.length / 2);
+            for (let j = 0; j < count; j++) {
+                const src = j * 2;
+                const dst = (uvCursor + j) * 2;
+                uvData![dst] = baked.textureCoordinates[src];
+                uvData![dst + 1] = baked.textureCoordinates[src + 1];
             }
             if (usesUvW) {
-                for (let i = 0; i < baked.textureCoordinates.length / 2; i++) {
-                    uvWData.push(baked.textureCoordinateW ? baked.textureCoordinateW[i] : 0);
+                for (let j = 0; j < count; j++) {
+                    uvWData![uvCursor + j] = baked.textureCoordinateW ? baked.textureCoordinateW[j] : 0;
                 }
             }
+            uvCursor += count;
         }
         for (const face of baked.faces) {
-            const mergedFace: Face = {
-                vertexIndices: Uint32Array.from(face.vertexIndices, index => index + vertexOffset),
-                textureIndices: face.textureIndices.length > 0
-                    ? Uint32Array.from(face.textureIndices, index => index + uvBase)
-                    : new Uint32Array(0),
-                normalIndices: face.normalIndices.length > 0
-                    ? Uint32Array.from(face.normalIndices)
-                    : new Uint32Array(0),
-                tangentIndices: face.tangentIndices.length > 0
-                    ? Uint32Array.from(face.tangentIndices)
-                    : new Uint32Array(0)
+            const vertexIndices = new Uint32Array(face.vertexIndices.length);
+            for (let k = 0; k < vertexIndices.length; k++) vertexIndices[k] = face.vertexIndices[k] + vertexOffset;
+            let textureIndices = emptyIndex;
+            if (face.textureIndices.length > 0) {
+                textureIndices = new Uint32Array(face.textureIndices.length);
+                for (let k = 0; k < textureIndices.length; k++) textureIndices[k] = face.textureIndices[k] + uvBase;
+            }
+            let normalIndices = emptyIndex;
+            if (face.normalIndices.length > 0) {
+                normalIndices = new Uint32Array(face.normalIndices.length);
+                normalIndices.set(face.normalIndices);
+            }
+            let tangentIndices = emptyIndex;
+            if (face.tangentIndices.length > 0) {
+                tangentIndices = new Uint32Array(face.tangentIndices.length);
+                tangentIndices.set(face.tangentIndices);
+            }
+            const mergedFace: any = {
+                vertexIndices,
+                textureIndices,
+                normalIndices,
+                tangentIndices
             };
             if (face.colorIndices !== undefined) {
-                mergedFace.colorIndices = Uint32Array.from(face.colorIndices, index => index + colorBase);
+                const colorIndices = new Uint32Array(face.colorIndices.length);
+                for (let k = 0; k < colorIndices.length; k++) colorIndices[k] = face.colorIndices[k] + colorBase;
+                mergedFace.colorIndices = colorIndices;
             }
             if (face.material !== undefined) mergedFace.material = face.material;
             if (face.group !== undefined) mergedFace.group = face.group;
@@ -5755,13 +5856,13 @@ function mergeBakedLeaves(leaves: LeafInstance[], name: string): Mesh {
             if (face.bevel !== undefined) mergedFace.bevel = face.bevel;
             if (face.colorInterpolation !== undefined) mergedFace.colorInterpolation = face.colorInterpolation;
             if (face.dissolveInterpolation !== undefined) mergedFace.dissolveInterpolation = face.dissolveInterpolation;
-            faces.push(mergedFace);
+            faces[faceCursor++] = mergedFace as Face;
         }
         for (const line of baked.lines) {
-            lines.push(line.map(index => index + vertexOffset));
+            lines[lineCursor++] = line.map(index => index + vertexOffset);
         }
         for (const point of baked.points) {
-            points.push(point.map(index => index + vertexOffset));
+            points[pointCursor++] = point.map(index => index + vertexOffset);
         }
         vertexOffset += baked.vertices.length / 4;
     }
@@ -5771,12 +5872,12 @@ function mergeBakedLeaves(leaves: LeafInstance[], name: string): Mesh {
     mesh.faces = faces;
     mesh.lines = lines;
     mesh.points = points;
-    if (colorRgb.length > 0) {
-        mesh.colors = Float32Array.from(colorRgb);
-        mesh.colorAlphas = Float32Array.from(colorAlpha);
+    if (colorData) {
+        mesh.colors = colorData;
+        mesh.colorAlphas = colorAlphaData!;
     }
-    if (uvData.length > 0) mesh.textureCoordinates = Float32Array.from(uvData);
-    if (usesUvW && uvWData.length > 0) mesh.textureCoordinateW = Float32Array.from(uvWData);
+    if (uvData) mesh.textureCoordinates = uvData;
+    if (uvWData) mesh.textureCoordinateW = uvWData;
     return mesh;
 }
 

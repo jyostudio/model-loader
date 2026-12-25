@@ -8,26 +8,85 @@ const unzlibSync =
 /**
  * 使用 zlib 解压 FBX 内嵌的压缩数据段。
  * @param compressedData 压缩后的字节数据。
+ * @param expectedLength 已知的解压后字节数（来自数组声明长度）；提供时在合理范围内直接预分配并读入。
  * @returns 解压得到的字节副本。
 */
-(compressedData: Uint8Array): Uint8Array => {
-    // @jyostudio/io 0.2.1 的 MemoryStream 内部按底层 buffer 的 0 偏移块拷贝，
-    // 需要传入从 0 开始的独立视图，而 FBX 属性是源文件中的一段子视图。
-    const input = new MemoryStream(compressedData.slice(), false);
-    const output = new MemoryStream();
+(compressedData: Uint8Array, expectedLength?: number): Uint8Array => {
+    // MemoryStream 的 (buffer, byteOffset, byteLength) 重载可直接引用源文件中压缩数组的视图，
+    // 避免先把整段压缩数据 slice 一份；解压输出分块读出后一次性拼接到精确大小结果。
+    const input = new MemoryStream(
+        new Uint8Array(compressedData.buffer),
+        compressedData.byteOffset,
+        compressedData.byteLength,
+        false
+    );
     const inflater = new ZLibStream(input, CompressionMode.decompress, true);
+    const chunks: Uint8Array[] = [];
+    const buffer = new Uint8Array(64 * 1024);
+    let total = 0;
+    let preallocatedResult: Uint8Array | undefined;
     try {
-        inflater.copyTo(output);
-        const segment = output.tryGetBuffer();
-        if (!segment) {
-            throw new Error("无法访问解压后的缓冲区。");
+        // 常规 FBX 数组长度已知且压缩比合理时，直接把解压输出写入精确大小的最终缓冲，
+        // 省去 64 KiB 分块 slice 和末尾拼接。异常压缩比/超大声明回退原分块路径，避免按不可信长度巨额预分配。
+        const canPreallocate = expectedLength !== undefined && Number.isSafeInteger(expectedLength) &&
+            expectedLength >= 0 && expectedLength <= 512 * 1024 * 1024 &&
+            expectedLength <= compressedData.byteLength * 1024 + 65536;
+        if (canPreallocate) {
+            const out = new Uint8Array(expectedLength);
+            let position = 0;
+            while (position < expectedLength) {
+                const count = inflater.read(out, position, expectedLength - position);
+                if (count <= 0) break;
+                position += count;
+            }
+            if (position === expectedLength) {
+                const probe = new Uint8Array(1);
+                const extra = inflater.read(probe, 0, 1);
+                if (extra <= 0) {
+                    preallocatedResult = out;
+                } else {
+                    const extraChunks: Uint8Array[] = [probe.slice(0, extra)];
+                    let extraTotal = extra;
+                    while (true) {
+                        const count = inflater.read(buffer, 0, buffer.length);
+                        if (count <= 0) break;
+                        extraChunks.push(buffer.slice(0, count));
+                        extraTotal += count;
+                    }
+                    const combined = new Uint8Array(expectedLength + extraTotal);
+                    combined.set(out, 0);
+                    let offset = expectedLength;
+                    for (const chunk of extraChunks) {
+                        combined.set(chunk, offset);
+                        offset += chunk.length;
+                    }
+                    preallocatedResult = combined;
+                }
+            } else {
+                // 流提前结束：返回实际长度的缓冲，让调用方保留原来相同的长度错误行为。
+                preallocatedResult = out.slice(0, position);
+            }
+        } else {
+            while (true) {
+                const count = inflater.read(buffer, 0, buffer.length);
+                if (count <= 0) break;
+                chunks.push(buffer.slice(0, count));
+                total += count;
+            }
         }
-        return new Uint8Array(segment.buffer.slice(segment.offset, segment.offset + segment.count));
     } finally {
-        inflater.close();
-        input.close();
-        output.close();
+        try { inflater.close(); } catch { /* 关闭错误不覆盖解压结果/异常 */ }
+        try { input.close(); } catch { /* 忽略关闭错误 */ }
     }
+    if (preallocatedResult !== undefined) return preallocatedResult;
+    if (chunks.length === 1) return chunks[0];
+    const result = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        result.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return result;
 };
 
 interface FBXNode {
@@ -37,6 +96,255 @@ interface FBXNode {
     properties: (number | string | bigint | number[] | Float32Array | Float64Array | Int32Array | BigInt64Array | Uint8Array)[];
     /** 子节点列表。 */
     children: FBXNode[];
+}
+
+interface CompiledFbxCurve {
+    /** 原始 KeyValueFloat 数组（用于边界直接返回原始元素）。 */
+    keyValue: ArrayLike<number>;
+    /** 按原 `getT` 规则预先转换的 KTime 整数值。 */
+    keyTimes: bigint[];
+    /** 预先做 Number() 转换的 KeyValueFloat。 */
+    keyValues: number[];
+    /** 展开到每个关键帧的 KeyAttrFlags；null 表示按 0x4 处理。 */
+    flags: Uint32Array | null;
+    /** 原始 KeyAttrDataFloat，保留其引用和缺失状态。 */
+    attrData: ArrayLike<number> | null;
+    /** 实际参与求值的关键帧数量（KeyTime/KeyValueFloat 长度的最小值）。 */
+    length: number;
+    /** keyTimes 是否单调非降；非单调时回退原线性扫描。 */
+    sorted: boolean;
+    /** 上一次命中的区间起点，单调采样时用于减少二分/扫描。 */
+    cursor: number;
+}
+
+interface FBXCurveConnection {
+    /** 曲线所属的 AnimationCurveNode 或对象 ID。 */
+    nodeId: string | number;
+    /** 曲线连接的通道选择器。 */
+    channel: string;
+}
+
+/**
+ * 从曲线节点的属性数组中取出实际的数值数组；保留旧实现的嵌套数组兼容逻辑。
+ * @param props 曲线子节点的 properties。
+ * @returns 数值数组；不存在时返回 null。
+ */
+function fbxCurveArrayProperty(props: FBXNode["properties"] | undefined): ArrayLike<any> | null {
+    if (!props || props.length === 0) return null;
+    if (Array.isArray(props[0]) || ArrayBuffer.isView(props[0])) return props[0] as ArrayLike<any>;
+    if (props.length > 1 && (Array.isArray(props[1]) || ArrayBuffer.isView(props[1]))) return props[1] as ArrayLike<any>;
+    return Array.isArray(props[0]) ? props[0] : null;
+}
+
+/**
+ * 将一条 AnimationCurve 节点预编译为可反复求值的数据；保持原 #getCurveValue 的读取顺序与数值转换。
+ * @param curve 目标 AnimationCurve 节点。
+ * @returns 编译结果；缺失/空关键帧时返回 null。
+ */
+function compileFbxCurve(curve: FBXNode): CompiledFbxCurve | null {
+    const keyTime = fbxCurveArrayProperty(curve.children.find(n => n.name === "KeyTime")?.properties) as ArrayLike<number | bigint> | null;
+    const keyValue = fbxCurveArrayProperty(curve.children.find(n => n.name === "KeyValueFloat")?.properties) as ArrayLike<number> | null;
+    if (!keyTime || !keyValue || keyTime.length === 0) return null;
+    const len = Math.min(keyTime.length, keyValue.length);
+    if (len === 0) return null;
+
+    const flags = fbxCurveArrayProperty(curve.children.find(n => n.name === "KeyAttrFlags")?.properties) as ArrayLike<any> | null;
+    const refCounts = fbxCurveArrayProperty(curve.children.find(n => n.name === "KeyAttrRefCount")?.properties) as ArrayLike<any> | null;
+    const attrData = fbxCurveArrayProperty(curve.children.find(n => n.name === "KeyAttrDataFloat")?.properties) as ArrayLike<number> | null;
+
+    const keyTimes = new Array<bigint>(len);
+    const keyValues = new Array<number>(len);
+    let sorted = true;
+    for (let i = 0; i < len; i++) {
+        const rawTime = keyTime[i];
+        const converted = typeof rawTime === "bigint" ? rawTime : BigInt(Math.floor(Number(rawTime)));
+        keyTimes[i] = converted;
+        if (i > 0 && converted < keyTimes[i - 1]) sorted = false;
+        keyValues[i] = Number(keyValue[i]);
+    }
+
+    let expandedFlags: Uint32Array | null = null;
+    if (flags && flags.length > 0) {
+        expandedFlags = new Uint32Array(len);
+        const hasRefCounts = refCounts !== null && refCounts.length > 0;
+        for (let keyIndex = 0; keyIndex < len; keyIndex++) {
+            if (!hasRefCounts) {
+                expandedFlags[keyIndex] = Number(flags[Math.min(keyIndex, flags.length - 1)]);
+                continue;
+            }
+            let accumulated = 0;
+            let value = Number(flags[flags.length - 1]);
+            for (let j = 0; j < flags.length; j++) {
+                accumulated += Math.max(1, Math.floor(Number(refCounts![j] ?? 1)));
+                if (keyIndex < accumulated) {
+                    value = Number(flags[j]);
+                    break;
+                }
+            }
+            expandedFlags[keyIndex] = value;
+        }
+    }
+
+    return { keyValue, keyTimes, keyValues, flags: expandedFlags, attrData, length: len, sorted, cursor: 0 };
+}
+
+/**
+ * 按当前区间语义找到应进入插值的关键帧区间起点。单调有序时优先沿 cursor 前进，切片倒退时回退二分；非单调时保持原线性首匹配。
+ * @param curve 预编译曲线。
+ * @param targetKTime 当前采样时间（KTime）。
+ * @returns [0, length - 2] 内的区间起点。
+ */
+function findFbxCurveInterval(curve: CompiledFbxCurve, targetKTime: bigint): number {
+    const times = curve.keyTimes;
+    const len = curve.length;
+    if (!curve.sorted) {
+        for (let i = 0; i < len - 1; i++) {
+            if (targetKTime >= times[i] && targetKTime <= times[i + 1]) return i;
+        }
+        return 0;
+    }
+    let i = curve.cursor;
+    if (i < 0 || i >= len - 1) i = 0;
+    // 目标时间倒退或恰好落在当前区间起点时从头部重新找，以保持原“首个匹配区间”的边界选择。
+    if (times[i] >= targetKTime) i = 0;
+    while (i < len - 2 && times[i + 1] < targetKTime) i++;
+    if (targetKTime < times[i] || targetKTime > times[i + 1]) {
+        // 防御异常游标；正常排序输入下与当前线性扫描选择的首个区间一致。
+        let lo = 0;
+        let hi = len - 1;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (times[mid] < targetKTime) lo = mid + 1;
+            else hi = mid;
+        }
+        i = Math.max(0, Math.min(len - 2, lo - 1));
+    }
+    curve.cursor = i;
+    return i;
+}
+
+/**
+ * 使用预编译数据计算曲线值；所有边界、步进/三次/旋转与 NaN 回退语义都与旧 #getCurveValue 一致。
+ * @param curve 预编译曲线。
+ * @param targetKTime 当前采样时间（KTime）。
+ * @param isRotation 是否为旋转通道（最短弧插值）。
+ * @returns 曲线值；无有效值时返回 null。
+ */
+function evaluateCompiledFbxCurve(curve: CompiledFbxCurve, targetKTime: bigint, isRotation: boolean): number | null {
+    const len = curve.length;
+    if (len === 0) return null;
+    const times = curve.keyTimes;
+    const values = curve.keyValues;
+    if (targetKTime <= times[0]) return curve.keyValue[0] as number;
+    if (targetKTime >= times[len - 1]) return curve.keyValue[len - 1] as number;
+    const i = findFbxCurveInterval(curve, targetKTime);
+    const ta = times[i];
+    const tb = times[i + 1];
+    if (!(targetKTime >= ta && targetKTime <= tb)) return curve.keyValue[0] as number;
+    const range = Number(tb - ta);
+    const t = range === 0 ? 0 : Number(targetKTime - ta) / range;
+    const va = values[i];
+    const vb = values[i + 1];
+    const flag = curve.flags ? curve.flags[i] : 0x4;
+    if ((flag & 0x0002) !== 0) {
+        // Constant / Step 插值。
+        return va;
+    }
+    if ((flag & 0x0008) !== 0 && len > 2) {
+        // Cubic：使用邻域割线作为切线近似 Hermite（与旧实现完全相同）。
+        const tPrev = i > 0 ? Number(times[i - 1]) : Number(ta);
+        const tNext = i + 2 < len ? Number(times[i + 2]) : Number(tb);
+        const vPrev = i > 0 ? values[i - 1] : va;
+        const vNext = i + 2 < len ? values[i + 2] : vb;
+        let delta = vb - va;
+        if (isRotation) {
+            while (delta > 180) delta -= 360;
+            while (delta < -180) delta += 360;
+        }
+        const tbMinusTa = Number(tb) - Number(ta);
+        let m0 = range > 0 ? delta / range : 0;
+        let m1 = m0;
+        let customSlope = false;
+        if (curve.attrData && curve.attrData.length >= len * 4) {
+            const r0 = Number(curve.attrData[i * 4]);
+            const l1 = Number(curve.attrData[i * 4 + 1]);
+            if (Number.isFinite(r0) && Number.isFinite(l1)) {
+                m0 = r0; m1 = l1; customSlope = true;
+            }
+        }
+        if (!customSlope && i > 0 && Number(ta) > tPrev) {
+            let prevDiff = va - vPrev;
+            if (isRotation) { while (prevDiff > 180) prevDiff -= 360; while (prevDiff < -180) prevDiff += 360; }
+            const pSlope = prevDiff / (Number(ta) - tPrev);
+            const nSlope = delta / range;
+            m0 = (pSlope + nSlope) * 0.5 * (range / Math.max(range, 1e-30));
+        }
+        if (!customSlope && i + 2 < len && tNext > Number(tb)) {
+            let nextDiff = vNext - vb;
+            if (isRotation) { while (nextDiff > 180) nextDiff -= 360; while (nextDiff < -180) nextDiff += 360; }
+            const nSlope = nextDiff / (tNext - Number(tb));
+            const cSlope = delta / range;
+            m1 = (cSlope + nSlope) * 0.5;
+        }
+        const t2 = t * t, t3 = t2 * t;
+        const h00 = 2 * t3 - 3 * t2 + 1;
+        const h10 = t3 - 2 * t2 + t;
+        const h01 = -2 * t3 + 3 * t2;
+        const h11 = t3 - t2;
+        const value = h00 * va + h10 * tbMinusTa * m0 + h01 * vb + h11 * tbMinusTa * m1;
+        if (Number.isFinite(value)) return value;
+    }
+    let diff = vb - va;
+    if (isRotation) {
+        while (diff > 180) diff -= 360;
+        while (diff < -180) diff += 360;
+    }
+    return va + diff * t;
+}
+
+/**
+ * 建立 curveNodeId → channel → 目标曲线的首匹配查找表；保留原循环“遇首条连接即停”的语义。
+ * @param animCurveToNode 曲线连接表。
+ * @param nodeMap 对象 ID 到 FBX 节点的映射。
+ * @returns 按 curveNodeId 与 channel 分组的曲线节点（缺失目标/首匹配缺失目标记为 null）。
+ */
+function buildFbxCurveLookup(
+    animCurveToNode: Map<string | number, FBXCurveConnection>,
+    nodeMap: Map<string | number, FBXNode>
+): Map<string, Map<string, FBXNode | null>> {
+    const lookup = new Map<string, Map<string, FBXNode | null>>();
+    for (const [curveId, info] of animCurveToNode) {
+        const curveNodeId = String(info.nodeId);
+        let channels = lookup.get(curveNodeId);
+        if (!channels) {
+            channels = new Map<string, FBXNode | null>();
+            lookup.set(curveNodeId, channels);
+        }
+        if (channels.has(info.channel)) continue;
+        channels.set(info.channel, nodeMap.get(curveId) || null);
+    }
+    return lookup;
+}
+
+/**
+ * 按 curveNodeId 汇总所有连接的曲线 ID（任意 channel），供关键帧存在性检查避免重复扫描连接表。
+ * @param animCurveToNode 曲线连接表。
+ * @returns curveNodeId → 曲线 ID 数组，保持连接表遍历顺序。
+ */
+function buildFbxCurveIdsByNode<T extends string | number>(
+    animCurveToNode: Map<T, FBXCurveConnection>
+): Map<string, T[]> {
+    const byNode = new Map<string, T[]>();
+    for (const [curveId, info] of animCurveToNode) {
+        const key = String(info.nodeId);
+        let list = byNode.get(key);
+        if (!list) {
+            list = [];
+            byNode.set(key, list);
+        }
+        list.push(curveId);
+    }
+    return byNode;
 }
 
 interface FBXVector3 {
@@ -397,6 +705,13 @@ function resolveFbxRelativeUrl(base: string, relative: string): string {
 }
 
 export class FBXLoader {
+    /** 当前 #sampleAnimation 的首匹配曲线查找表；只在一次同步采样期间有效。 */
+    #activeCurveLookup: Map<string, Map<string, FBXNode | null>> | null = null;
+    /** 当前 #sampleAnimation 的预编译曲线缓存（按目标曲线节点对象）。 */
+    #activeCompiledCurves: Map<FBXNode, CompiledFbxCurve | null> | null = null;
+    /** 当前样本统一的 KTime，避免每个通道重复 BigInt 转换。 */
+    #activeTargetKTime: bigint | null = null;
+
     /**
      * 结构化构造函数。
      * @returns FBXLoader 实例。
@@ -416,28 +731,28 @@ export class FBXLoader {
             return toTypedArrays(this.#convertFBXToModel(root));
         }
 
-        let buffer: ArrayBuffer;
+        let bytes: Uint8Array;
         if (content instanceof ArrayBuffer) {
-            buffer = content;
+            bytes = new Uint8Array(content);
         } else if (ArrayBuffer.isView(content)) {
-            // 复制到从 0 开始的独立 ArrayBuffer，兼容 Buffer/DataView 等非零 byteOffset 视图。
-            buffer = new Uint8Array(content.buffer, content.byteOffset, content.byteLength).slice().buffer;
+            // 保留视图的 byteOffset/byteLength，零拷贝建立字节视图（兼容 Buffer/DataView 等非零偏移）。
+            bytes = new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
         } else {
             throw new Error("FBXLoader.parse：content 必须是字符串、ArrayBuffer 或 ArrayBufferView。");
         }
 
         const magic = "Kaydara FBX Binary  \x00";
-        const header = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, magic.length));
+        const header = bytes.subarray(0, Math.min(bytes.byteLength, magic.length));
         let isBinary = header.length >= magic.length;
         for (let i = 0; isBinary && i < magic.length; i++) {
             if (header[i] !== magic.charCodeAt(i)) isBinary = false;
         }
 
         if (isBinary) {
-            const root = this.#parseBinary(buffer);
+            const root = this.#parseBinary(bytes);
             return toTypedArrays(this.#convertFBXToModel(root));
         }
-        const text = Encoding.utf8.getString(new Uint8Array(buffer));
+        const text = Encoding.utf8.getString(bytes);
         const root = this.#parseASCII(text);
         return toTypedArrays(this.#convertFBXToModel(root));
     }
@@ -680,7 +995,21 @@ export class FBXLoader {
                 }
                 const valStr = propsStr.substring(start, p).trim();
                 const num = parseFloat(valStr);
-                if (/^[+-]?\d+$/.test(valStr) && Number.isFinite(num) && !Number.isSafeInteger(num)) {
+                // 仅当数值可能超出安全整数范围时才检查字面量是否为纯整数；
+                // 普通小整数/浮点跳过正则，避免每个属性都执行一次正则匹配。
+                let integerLiteral = false;
+                if (Number.isFinite(num) && !Number.isSafeInteger(num) && valStr.length > 0) {
+                    let i = (valStr.charCodeAt(0) === 43 || valStr.charCodeAt(0) === 45) ? 1 : 0;
+                    integerLiteral = i < valStr.length;
+                    for (; i < valStr.length; i++) {
+                        const code = valStr.charCodeAt(i);
+                        if (code < 48 || code > 57) {
+                            integerLiteral = false;
+                            break;
+                        }
+                    }
+                }
+                if (integerLiteral) {
                     try {
                         props.push(BigInt(valStr));
                     } catch {
@@ -697,11 +1026,11 @@ export class FBXLoader {
 
     /**
      * 解析二进制 FBX 数据并生成节点树。
-     * @param buffer 完整的二进制 FBX 数据缓冲区。
+     * @param bytes 完整二进制 FBX 数据的字节视图（保留 byteOffset）。
      * @returns 包含全部顶层节点的根节点。
     */
-    #parseBinary(buffer: ArrayBuffer): FBXNode {
-        const data = new DataView(buffer);
+    #parseBinary(bytes: Uint8Array): FBXNode {
+        const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         let offset = 0;
 
         // 检查二进制 FBX 文件头 "Kaydara FBX Binary  \x00"（21 字节 + 0x1A 0x00）
@@ -722,7 +1051,7 @@ export class FBXLoader {
 
         const root: FBXNode = { name: "Root", properties: [], children: [] };
 
-        while (offset < buffer.byteLength) {
+        while (offset < bytes.byteLength) {
             const result = this.#readBinaryNode(data, offset, version);
             if (!result) break; // 空记录（Null record）
             root.children.push(result.node);
@@ -907,7 +1236,7 @@ export class FBXLoader {
                     }
                 } else if (encoding === 1) {
                     const compressedData = new Uint8Array(data.buffer, data.byteOffset + offset, compressedLen);
-                    const decompressed = unzlibSync(compressedData);
+                    const decompressed = unzlibSync(compressedData, arrayLen * elementSize);
                     // 解压结果是新分配的内存，可以安全直接作为 ArrayBuffer 使用
                     if (decompressed.byteOffset === 0 && decompressed.byteLength === decompressed.buffer.byteLength) {
                         arrayBuffer = decompressed.buffer;
@@ -2496,6 +2825,8 @@ export class FBXLoader {
         const objsNodeForAnim = root.children.find(n => n.name === "Objects");
         if(objsNodeForAnim) stackNodes.push(...objsNodeForAnim.children.filter(n => n.name === "AnimationStack"));
         
+        // 关键帧存在性检查按 curveNodeId 直接查函数曲线 ID，避免为每个曲线节点重复扫描整个连接表。
+        const curveIdsByNodeId = buildFbxCurveIdsByNode(animCurveToNode);
         for (const stack of stackNodes) {
              const rawName = typeof stack.properties[1] === "string" ? stack.properties[1] : String(stack.properties[0]);
              // 为稳妥起见，全局替换所有 "::"
@@ -2626,8 +2957,9 @@ export class FBXLoader {
              (curveNode: FBXNode | undefined): boolean => {
                  if (!curveNode) return false;
                  const curveNodeId = String(curveNode.properties[0]);
-                 for (const [curveId, connection] of animCurveToNode) {
-                     if (String(connection.nodeId) !== curveNodeId) continue;
+                 const curveIds = curveIdsByNodeId.get(curveNodeId);
+                 if (!curveIds) return false;
+                 for (const curveId of curveIds) {
                      const curve = nodeMap.get(curveId);
                      const keyTime = curve?.children.find(n => n.name === "KeyTime");
                      const keyValue = curve?.children.find(n => n.name === "KeyValueFloat");
@@ -4585,13 +4917,26 @@ export class FBXLoader {
         // 计算帧数：使用 floor 确保常规帧不超过 duration
         const totalFrames = Math.floor(duration * fps);
         const keyframes: Keyframe[] = [];
+        // 曲线预编译只属于本次采样；首匹配、缺失目标和编译缓存均与原有按次扫描语义一致。
+        this.#activeCurveLookup = buildFbxCurveLookup(animCurveToNode, nodeMap);
+        this.#activeCompiledCurves = new Map<FBXNode, CompiledFbxCurve | null>();
+        this.#activeTargetKTime = null;
         
-        // 收集需要采样的时间点
-        // 注意：对于循环动画，最后一帧（t=duration）通常等于第一帧（t=0）
-        // 我们不需要在 duration 处添加额外的帧，因为播放器在循环时会自动回到第一帧
-        const sampleTimes: number[] = [];
-        for (let f = 0; f <= totalFrames; f++) {
-            sampleTimes.push(f * frameTime);
+        // 时间点不再收集为数组：每样本按原公式 f * frameTime 计算，保持舍入不变。
+        const layeredSampling = !!(useLayeredAnimation && layerSamples && nodeIndexById);
+        const sampledBoneIndices = layeredSampling ? [] : Array.from(boneDefaults?.keys() ?? boneCurves.keys());
+        const boneBaseProperties = new Map<number, FBXTransformProperties>();
+        for (const boneIdx of sampledBoneIndices) {
+            boneBaseProperties.set(boneIdx, boneDefaults?.get(boneIdx) ?? this.#getNodeTransformProperties(undefined));
+        }
+        // 无任何动画曲线的骨骼每帧矩阵完全相同：只按原组合函数计算一次，关键帧中复制独立数组。
+        // 有任一曲线的骨骼仍走原 fbxComposeLocalTransform，保持矩阵乘法顺序/舍入不变。
+        const staticBoneTransformValues = new Map<number, any>();
+        for (const boneIdx of sampledBoneIndices) {
+            const curves = boneCurves.get(boneIdx) ?? {};
+            if (curves.translation || curves.rotation || curves.scaling) continue;
+            const transform = fbxComposeLocalTransform(boneBaseProperties.get(boneIdx)!);
+            staticBoneTransformValues.set(boneIdx, (transform as any).values ? (transform as any).values : transform);
         }
         const morphTracks = new Map<string, {
             /** 变形通道节点 ID。 */
@@ -4617,8 +4962,11 @@ export class FBXLoader {
             }
         }
 
-        for (const time of sampleTimes) {
+        for (let frameIndex = 0; frameIndex <= totalFrames; frameIndex++) {
+            const time = frameIndex * frameTime;
             const evalTime = startTime + time; // 使用全局时间对曲线求值
+            // 所有通道共享同一样本时间；把原 #getCurveValue 内的 BigInt 转换提前到样本级。
+            this.#activeTargetKTime = BigInt(Math.floor(evalTime * 46186158000));
 
              if (useLayeredAnimation && layerSamples && nodeIndexById) {
                 for (const boneIdx of layeredBoneIds) {
@@ -4729,10 +5077,18 @@ export class FBXLoader {
                 }
             } else {
 
-            const bonesToSample = boneDefaults?.keys() ?? boneCurves.keys();
-            for (const boneIdx of bonesToSample) {
+            for (const boneIdx of sampledBoneIndices) {
+                const staticValue = staticBoneTransformValues.get(boneIdx);
+                if (staticValue !== undefined) {
+                    keyframes.push({
+                        boneIndex: boneIdx,
+                        time: time,
+                        transform: typeof staticValue.slice === "function" ? staticValue.slice() : staticValue
+                    });
+                    continue;
+                }
                 const curves = boneCurves.get(boneIdx) ?? {};
-                const base = boneDefaults?.get(boneIdx) ?? this.#getNodeTransformProperties(undefined);
+                const base = boneBaseProperties.get(boneIdx) ?? boneDefaults?.get(boneIdx) ?? this.#getNodeTransformProperties(undefined);
                 let tx = base.translation.x, ty = base.translation.y, tz = base.translation.z;
                 let rx = base.rotation.x, ry = base.rotation.y, rz = base.rotation.z;
                 let sx = base.scaling.x, sy = base.scaling.y, sz = base.scaling.z;
@@ -4854,6 +5210,9 @@ export class FBXLoader {
         if (morphTracks.size > 0) clip.morphWeightTracks = [...morphTracks.values()];
         if (nodeKeyframes.length > 0) clip.nodeKeyframes = nodeKeyframes;
         if (propertyTracks.size > 0) clip.propertyTracks = [...propertyTracks.values()];
+        this.#activeCurveLookup = null;
+        this.#activeCompiledCurves = null;
+        this.#activeTargetKTime = null;
         return clip;
     }
 
@@ -4872,6 +5231,30 @@ export class FBXLoader {
         nodeId: string | number,
         /** 曲线通道选择器。 */
         channel: string }>, isRotation: boolean = false): number | null {
+        // #sampleAnimation 已建立首匹配查找表和本样本统一 KTime；此路径不再扫描连接表或创建闭包。
+        const activeLookup = this.#activeCurveLookup;
+        if (activeLookup) {
+            const channels = activeLookup.get(String(curveNode.properties[0]));
+            if (!channels || !channels.has(channelSelector)) return null;
+            const targetCurve = channels.get(channelSelector);
+            if (!targetCurve) return null;
+            let curveCache = this.#activeCompiledCurves;
+            if (!curveCache) {
+                curveCache = new Map<FBXNode, CompiledFbxCurve | null>();
+                this.#activeCompiledCurves = curveCache;
+            }
+            let compiled = curveCache.get(targetCurve);
+            if (compiled === undefined) {
+                compiled = compileFbxCurve(targetCurve);
+                curveCache.set(targetCurve, compiled);
+            }
+            if (!compiled) return null;
+            let targetKTime = this.#activeTargetKTime;
+            if (targetKTime === null) targetKTime = BigInt(Math.floor(time * 46186158000));
+            return evaluateCompiledFbxCurve(compiled, targetKTime, isRotation);
+        }
+
+        // 无 #sampleAnimation 上下文的兼容回退：保持旧实现逐次扫描/求值。
         const cNodeId = curveNode.properties[0];
         let targetCurve: FBXNode | null = null;
         for (const [cId, info] of animCurveToNode) {

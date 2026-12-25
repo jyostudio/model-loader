@@ -16,7 +16,6 @@ import {
     GeometryType,
     type AnimationBoneTrack,
     type AnimationChannelData,
-    type AnimationChannelSet,
     type AnimationClip,
     type AnimationNodeTrack,
     type Camera,
@@ -36,6 +35,10 @@ import {
     type TextureMap,
     type UVSet
 } from "../../core/index.js";
+import {
+    defineLazyProperty,
+    markKeyframesDerivedFromTracks
+} from "../../core/lazy-property.js";
 import { decodeText, decodeUtf8Strict, toUint8Array } from "../../utils/binary.js";
 import {
     cloneMesh,
@@ -77,6 +80,13 @@ import {
     sniffImageMime,
     type DecodedImage
 } from "./image-decoder.js";
+import {
+    decodeImageWithImageBitmap,
+    getImageBitmapDecoderEnvironment,
+    inspectImageForBitmapDecode,
+    type ImageBitmapDecoderEnvironment,
+    type InspectedBitmapImage
+} from "./image-bitmap-decoder.js";
 import { parseKtx2Metadata, type Ktx2Metadata } from "./ktx2-decoder.js";
 import {
     generateFlatNormals,
@@ -802,6 +812,8 @@ interface ImageInfo {
     resolvedUri?: string;
     /** 解码后的 RGBA8 像素（decodeImages 且解码成功时）。 */
     decoded?: DecodedImage;
+    /** 是否等待异步阶段（createImageBitmap 快路径或同步回退）解码像素。 */
+    decodeDeferred?: boolean;
     /** 解码失败原因（非严格模式记录）。 */
     decodeError?: string;
     /** 是否为不解码的矢量图（SVG）。 */
@@ -1218,6 +1230,12 @@ class GLTFModelBuilder {
     private meshInstanceCounts = new Map<number, number>();
     /** 是否将支持的图像解码为 RGBA8 像素。 */
     private readonly decodeImages: boolean;
+    /** 是否把像素解码推迟到 buildAsync 的异步阶段（仅在原生快路径可用时开启）。 */
+    private deferImageDecode = false;
+    /** 按首次引用顺序登记待解码图像，保证异步阶段的像素预算顺序与同步路径一致。 */
+    private readonly deferredImageInfos: ImageInfo[] = [];
+    /** 图像索引到引用它的纹理映射列表；异步解码完成后回填 decodedImage。 */
+    private readonly textureMapsByImage = new Map<number, any[]>();
     /** 图像解码失败时是否立即中止加载。 */
     private readonly strictImageDecode: boolean;
     /** 单张图像允许解码的最大像素数。 */
@@ -1376,6 +1394,176 @@ class GLTFModelBuilder {
         this.parseLights(model);
         this.attachMetadata(model);
         return model;
+    }
+
+    /**
+     * 异步构建模型：在具备 createImageBitmap/OffscreenCanvas 的环境中使用原生图片解码快路径，
+     * 不兼容环境（Node、缺少能力的 Worker 等）保持同步 JS 解码路径不变。
+     * @param signal 可选中止信号；在异步解码批次之间检查。
+     * @returns 异步构建完成的模型。
+     */
+    public async buildAsync(signal?: AbortSignal): Promise<Model> {
+        const abort = (): never => {
+            if (signal?.reason !== undefined) throw signal.reason;
+            const error = new Error("GLTFLoader.load 已中止（AbortSignal）。");
+            error.name = "AbortError";
+            throw error;
+        };
+        if (signal?.aborted) abort();
+        const environment = this.decodeImages ? getImageBitmapDecoderEnvironment() : undefined;
+        if (!environment) return this.build();
+
+        this.deferImageDecode = true;
+        let model: Model;
+        try {
+            model = this.build();
+        } finally {
+            this.deferImageDecode = false;
+        }
+        if (this.deferredImageInfos.length > 0) {
+            await this.decodeDeferredImages(environment, signal, abort);
+            this.attachMetadata(model);
+        }
+        return model;
+    }
+
+    /**
+     * 解码 build() 阶段延迟登记的图像：
+     * - 原生支持的格式先做文件头预检与像素预算校验，再按有界并发调用 createImageBitmap；
+     * - KTX2/SVG、文件头预检失败或原生解码失败的图像回退到同步 JS 解码器；
+     * - 以首次引用顺序提交结果，像素累计上限语义与同步路径一致。
+     * @param environment 已检测到的原生解码环境。
+     * @param signal 可选中止信号。
+     * @param abort 已中止时抛出错误的回调。
+     */
+    private async decodeDeferredImages(
+        environment: ImageBitmapDecoderEnvironment,
+        signal: AbortSignal | undefined,
+        abort: () => never
+    ): Promise<void> {
+        if (signal?.aborted) abort();
+        /** 原生路径队列项。 */
+        interface NativeImageTask {
+            /** 队列项类型。 */
+            kind: "native";
+            /** 待写回状态的图像记录。 */
+            info: ImageInfo;
+            /** 原始图像字节。 */
+            bytes: Uint8Array;
+            /** 文件头预检结果。 */
+            inspected: InspectedBitmapImage;
+            /** 像素总数。 */
+            pixels: number;
+        }
+        /** 同步回退队列项。 */
+        interface FallbackImageTask {
+            /** 队列项类型。 */
+            kind: "fallback";
+            /** 待同步解码的图像记录。 */
+            info: ImageInfo;
+        }
+        const queue: Array<NativeImageTask | FallbackImageTask> = [];
+        for (const info of this.deferredImageInfos) {
+            const bytes = info.embeddedContent ?? info.externalContent;
+            if (!bytes) {
+                info.decodeDeferred = false;
+                continue;
+            }
+            let inspected: InspectedBitmapImage | undefined;
+            try {
+                inspected = inspectImageForBitmapDecode(bytes, info.mimeType);
+            } catch {
+                // 文件头损坏/不支持的文件头交给同步解码器生成原有错误与记录语义。
+                inspected = undefined;
+            }
+            if (!inspected) {
+                queue.push({ kind: "fallback", info });
+                continue;
+            }
+            if (inspected.pixels > this.maxDecodedImagePixels) {
+                fail(
+                    `image[${info.index}]`,
+                    `${inspected.mimeType} 解码失败: 像素数 ${inspected.pixels} 超过上限 ${this.maxDecodedImagePixels}（像素预算超限；可通过 options.maxDecodedImagePixels / options.maxTotalDecodedImagePixels 调整）`
+                );
+            }
+            queue.push({ kind: "native", info, bytes, inspected, pixels: inspected.pixels });
+        }
+
+        /** 同时在途的原生位图解码数量上限，避免一次性放大过多像素缓冲。 */
+        const maxConcurrent = 4;
+        let cursor = 0;
+        while (cursor < queue.length) {
+            if (signal?.aborted) abort();
+            const batch: NativeImageTask[] = [];
+            while (batch.length < maxConcurrent && cursor < queue.length) {
+                const item = queue[cursor];
+                if (item.kind === "fallback") {
+                    if (batch.length > 0) break;
+                    cursor++;
+                    item.info.decodeDeferred = false;
+                    this.decodeImageInfoSync(item.info);
+                    this.syncDecodedImageToTextureMaps(item.info);
+                    continue;
+                }
+                let reserved = 0;
+                for (const running of batch) reserved += running.pixels;
+                const remainingTotal = this.maxTotalDecodedImagePixels - this.decodedImagePixels - reserved;
+                if (item.pixels > remainingTotal) {
+                    if (batch.length > 0) break;
+                    fail(
+                        `image[${item.info.index}]`,
+                        `图像解码像素累计 ${this.decodedImagePixels + item.pixels} 超过上限 ${this.maxTotalDecodedImagePixels}（可通过 options.maxTotalDecodedImagePixels 调整）`
+                    );
+                }
+                cursor++;
+                batch.push(item);
+            }
+            if (batch.length === 0) continue;
+
+            const outcomes = await Promise.all(batch.map(async task => {
+                try {
+                    const decoded = await decodeImageWithImageBitmap(task.bytes, task.inspected, environment, {
+                        maxPixels: this.maxDecodedImagePixels,
+                        signal
+                    });
+                    return { ok: true as const, decoded };
+                } catch (error) {
+                    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+                    return { ok: false as const };
+                }
+            }));
+            if (signal?.aborted) abort();
+
+            for (let i = 0; i < batch.length; i++) {
+                const task = batch[i];
+                const outcome = outcomes[i];
+                task.info.decodeDeferred = false;
+                if (outcome.ok) {
+                    const pixels = outcome.decoded.width * outcome.decoded.height;
+                    if (this.decodedImagePixels + pixels > this.maxTotalDecodedImagePixels) {
+                        fail(
+                            `image[${task.info.index}]`,
+                            `图像解码像素累计 ${this.decodedImagePixels + pixels} 超过上限 ${this.maxTotalDecodedImagePixels}（可通过 options.maxTotalDecodedImagePixels 调整）`
+                        );
+                    }
+                    this.decodedImagePixels += pixels;
+                    task.info.decoded = outcome.decoded;
+                    if (outcome.decoded.ktx2) task.info.ktx2Metadata = outcome.decoded.ktx2;
+                    if (task.info.mimeType === undefined) task.info.mimeType = outcome.decoded.mimeType;
+                } else {
+                    // 单个图像在浏览器中不支持/解码失败时回退 JS，保持与同步路径一致的结果与错误记录。
+                    this.decodeImageInfoSync(task.info);
+                }
+                this.syncDecodedImageToTextureMaps(task.info);
+            }
+        }
+        for (const info of this.deferredImageInfos) {
+            if (info.decodeDeferred) {
+                info.decodeDeferred = false;
+                this.decodeImageInfoSync(info);
+            }
+            this.syncDecodedImageToTextureMaps(info);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -1577,6 +1765,21 @@ class GLTFModelBuilder {
             }
         }
         if (!this.decodeImages) return;
+        if (this.deferImageDecode) {
+            info.decodeDeferred = true;
+            this.deferredImageInfos.push(info);
+            return;
+        }
+        this.decodeImageInfoSync(info);
+    }
+
+    /**
+     * 使用同步 JS 解码器处理图像像素：非严格模式下记录错误而不中断，像素预算超限始终抛错。
+     * @param info 待读取内容并写回解码状态、错误或 KTX2 元数据的图像记录。
+     */
+    private decodeImageInfoSync(info: ImageInfo): void {
+        const bytes = info.embeddedContent ?? info.externalContent;
+        if (!bytes) return;
         try {
             const remaining = this.maxTotalDecodedImagePixels - this.decodedImagePixels;
             if (remaining <= 0) {
@@ -1616,6 +1819,26 @@ class GLTFModelBuilder {
     }
 
     /**
+     * 把图像最新解码结果同步到引用它的全部 TextureMap，供延迟解码路径在构建完成后回填。
+     * @param info 已更新 decoded/ktx2Metadata/decodeError/decodeSkipped 的图像记录。
+     */
+    private syncDecodedImageToTextureMaps(info: ImageInfo): void {
+        const maps = this.textureMapsByImage.get(info.index);
+        if (!maps || maps.length === 0) return;
+        for (const anyMap of maps) {
+            if (info.decoded !== undefined) {
+                anyMap.decodedImage = info.decoded;
+                anyMap.imageData = info.decoded;
+                if (info.decoded.ktx2 !== undefined) anyMap.ktx2 = info.decoded.ktx2;
+            } else if (info.ktx2Metadata !== undefined) {
+                anyMap.ktx2 = info.ktx2Metadata;
+            }
+            if (info.decodeError !== undefined) anyMap.decodeError = info.decodeError;
+            if (info.decodeSkipped) anyMap.imageDecodeSkipped = true;
+        }
+    }
+
+    /**
      * 读取并缓存单个 glTF 图像，按需要从 bufferView、data URI 或外部 URI 获取字节。
      * @param index 图像在 images 数组中的索引。
      * @param context 引用该图像的字段定位路径。
@@ -1646,6 +1869,7 @@ class GLTFModelBuilder {
         if (hasView) {
             const viewIndex = readIndex(raw.bufferView, Array.isArray(this.doc.bufferViews) ? this.doc.bufferViews.length : 0, `${ctx}.bufferView`);
             if (!declaredMime) fail(`${ctx}.mimeType`, "使用 bufferView 的 image 必须声明非空 mimeType");
+            // 保留独立副本：图像字节会随输出材质长期存活；直接引用 GLB buffer 子视图会让小纹理钉住整个大 buffer。
             const bytes = this.reader.getBufferViewBytes(viewIndex).slice();
             info = {
                 index,
@@ -1932,6 +2156,12 @@ class GLTFModelBuilder {
             anyMap.xmpPacketIndex = imageXmp.index;
             anyMap.xmp = imageXmp.packet;
         }
+        let imageMaps = this.textureMapsByImage.get(image.index);
+        if (!imageMaps) {
+            imageMaps = [];
+            this.textureMapsByImage.set(image.index, imageMaps);
+        }
+        imageMaps.push(anyMap);
         return map;
     }
 
@@ -3060,6 +3290,11 @@ class GLTFModelBuilder {
         }
         const data = this.reader.readAccessor(accIndex);
         if (data instanceof Float32Array && data.length === layout.totalComponents) {
+            // 归一化整数由整数分量除以固定分母得到，所有可能结果均为有限浮点数；
+            // 外部解码覆盖（Draco）时仍走逐元素校验，保持相同错误契约。
+            if (layout.normalized && layout.componentKind !== "float" && !this.reader.hasExternalAccessorValue(accIndex)) {
+                return data;
+            }
             for (let i = 0; i < data.length; i++) {
                 if (!Number.isFinite(data[i])) {
                     fail(context, `accessor[${accIndex}] 包含非有限数值（组件 ${i}）`);
@@ -3133,6 +3368,10 @@ class GLTFModelBuilder {
             fail(context, `JOINTS accessor[${accIndex}] 必须是非归一化的无符号整数类型`);
         }
         const data = this.reader.readAccessor(accIndex);
+        if (data instanceof Uint32Array && data.length === layout.totalComponents) {
+            // Uint32Array 视图天然保证非负整数；校验收敛在后续蒙皮索引组装处。
+            return data;
+        }
         const out = new Uint32Array(layout.totalComponents);
         for (let i = 0; i < out.length; i++) {
             const value = Number(data[i]);
@@ -3160,6 +3399,30 @@ class GLTFModelBuilder {
             fail(context, `WEIGHTS accessor[${accIndex}].count=${layout.count} 与顶点数 ${expectedCount} 不一致`);
         }
         const data = this.reader.readAccessor(accIndex);
+        if (data instanceof Float32Array && data.length === layout.totalComponents) {
+            const normalizedInteger = layout.normalized && layout.componentKind !== "float" && !this.reader.hasExternalAccessorValue(accIndex);
+            // 归一化无符号整数保证有限且非负；归一化有符号整数保证有限但仍需拒绝负权重。
+            if (normalizedInteger && layout.componentKind === "uint") {
+                return data;
+            }
+            if (normalizedInteger) {
+                for (let i = 0; i < data.length; i++) {
+                    if (data[i] < 0) {
+                        fail(context, `WEIGHTS accessor[${accIndex}] 包含负权重 ${data[i]}（组件 ${i}）`);
+                    }
+                }
+                return data;
+            }
+            for (let i = 0; i < data.length; i++) {
+                if (!Number.isFinite(data[i])) {
+                    fail(context, `WEIGHTS accessor[${accIndex}] 包含非有限数值（组件 ${i}）`);
+                }
+                if (data[i] < 0) {
+                    fail(context, `WEIGHTS accessor[${accIndex}] 包含负权重 ${data[i]}（组件 ${i}）`);
+                }
+            }
+            return data;
+        }
         const out = new Float32Array(layout.totalComponents);
         for (let i = 0; i < out.length; i++) {
             const value = Number(data[i]);
@@ -3551,17 +3814,64 @@ class GLTFModelBuilder {
             }
             const data = this.reader.readAccessor(colorAccessor);
             const components = layout.type === "VEC4" ? 4 : 3;
-            colors = new Float32Array(vertexCount * 3);
-            if (components === 4) colorAlphas = new Float32Array(vertexCount);
-            for (let v = 0; v < vertexCount; v++) {
-                const base = v * components;
-                for (let c = 0; c < components; c++) {
-                    const value = Number(data[base + c]);
-                    if (!Number.isFinite(value)) {
-                        fail(`${ctx}.attributes.COLOR_0`, `accessor[${colorAccessor}] 包含非有限颜色值（顶点 ${v}）`);
+            const colorContext = `${ctx}.attributes.COLOR_0`;
+            const colorData = new Float32Array(vertexCount * 3);
+            const alphaData = components === 4 ? new Float32Array(vertexCount) : undefined;
+            colors = colorData;
+            colorAlphas = alphaData;
+            if (data instanceof Float32Array) {
+                const finiteGuaranteed = layout.normalized &&
+                    layout.componentKind !== "float" &&
+                    !this.reader.hasExternalAccessorValue(colorAccessor);
+                if (components === 3) {
+                    if (finiteGuaranteed) {
+                        // 归一化整数解码结果必为有限浮点数，RGB 与源数组一一对应，可直接整段拷贝。
+                        colorData.set(data);
+                    } else {
+                        // VEC3 的 RGB 输出与源数组逐分量一一对应，直接顺序拷贝并检查有限性。
+                        for (let i = 0; i < data.length; i++) {
+                            const value = data[i];
+                            if (!Number.isFinite(value)) {
+                                fail(colorContext, `accessor[${colorAccessor}] 包含非有限颜色值（顶点 ${Math.floor(i / 3)}）`);
+                            }
+                            colorData[i] = value;
+                        }
                     }
-                    if (c < 3) colors[v * 3 + c] = value;
-                    else if (colorAlphas) colorAlphas[v] = value;
+                } else {
+                    if (finiteGuaranteed) {
+                        for (let v = 0, src = 0, dst = 0; v < vertexCount; v++, src += 4, dst += 3) {
+                            colorData[dst] = data[src];
+                            colorData[dst + 1] = data[src + 1];
+                            colorData[dst + 2] = data[src + 2];
+                            alphaData![v] = data[src + 3];
+                        }
+                    } else {
+                        for (let v = 0, src = 0, dst = 0; v < vertexCount; v++, src += 4, dst += 3) {
+                            const r = data[src];
+                            const g = data[src + 1];
+                            const b = data[src + 2];
+                            const a = data[src + 3];
+                            if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b) || !Number.isFinite(a)) {
+                                fail(colorContext, `accessor[${colorAccessor}] 包含非有限颜色值（顶点 ${v}）`);
+                            }
+                            colorData[dst] = r;
+                            colorData[dst + 1] = g;
+                            colorData[dst + 2] = b;
+                            alphaData![v] = a;
+                        }
+                    }
+                }
+            } else {
+                for (let v = 0; v < vertexCount; v++) {
+                    const base = v * components;
+                    for (let c = 0; c < components; c++) {
+                        const value = Number(data[base + c]);
+                        if (!Number.isFinite(value)) {
+                            fail(colorContext, `accessor[${colorAccessor}] 包含非有限颜色值（顶点 ${v}）`);
+                        }
+                        if (c < 3) colorData[v * 3 + c] = value;
+                        else if (alphaData) alphaData[v] = value;
+                    }
                 }
             }
         }
@@ -3596,22 +3906,44 @@ class GLTFModelBuilder {
             const offsets = new Uint32Array(vertexCount + 1);
             const jointIndices = new Uint32Array(vertexCount * perVertex);
             const jointWeights = new Float32Array(vertexCount * perVertex);
-            for (let v = 0; v < vertexCount; v++) {
-                offsets[v] = v * perVertex;
-                let sum = 0;
-                for (const set of sets) {
-                    for (let c = 0; c < 4; c++) sum += set.weights[v * 4 + c];
+            if (sets.length === 1) {
+                const joints = sets[0].joints;
+                const weights = sets[0].weights;
+                for (let v = 0, k = 0; v < vertexCount; v++, k += 4) {
+                    offsets[v] = k;
+                    const sum = weights[k] + weights[k + 1] + weights[k + 2] + weights[k + 3];
+                    if (!Number.isFinite(sum) || !(sum > 0)) {
+                        fail(ctx, `顶点 ${v} 的蒙皮权重和必须大于 0（实际 ${sum}），无法归一化`);
+                    }
+                    const inv = 1 / sum;
+                    jointIndices[k] = joints[k];
+                    jointIndices[k + 1] = joints[k + 1];
+                    jointIndices[k + 2] = joints[k + 2];
+                    jointIndices[k + 3] = joints[k + 3];
+                    jointWeights[k] = weights[k] * inv;
+                    jointWeights[k + 1] = weights[k + 1] * inv;
+                    jointWeights[k + 2] = weights[k + 2] * inv;
+                    jointWeights[k + 3] = weights[k + 3] * inv;
                 }
-                if (!Number.isFinite(sum) || !(sum > 0)) {
-                    fail(ctx, `顶点 ${v} 的蒙皮权重和必须大于 0（实际 ${sum}），无法归一化`);
-                }
-                const inv = 1 / sum;
-                for (let s = 0; s < sets.length; s++) {
-                    const set = sets[s];
-                    for (let c = 0; c < 4; c++) {
-                        const outIndex = v * perVertex + s * 4 + c;
-                        jointIndices[outIndex] = set.joints[v * 4 + c];
-                        jointWeights[outIndex] = set.weights[v * 4 + c] * inv;
+            } else {
+                let k = 0;
+                for (let v = 0; v < vertexCount; v++) {
+                    offsets[v] = k;
+                    let sum = 0;
+                    for (const set of sets) {
+                        for (let c = 0; c < 4; c++) sum += set.weights[v * 4 + c];
+                    }
+                    if (!Number.isFinite(sum) || !(sum > 0)) {
+                        fail(ctx, `顶点 ${v} 的蒙皮权重和必须大于 0（实际 ${sum}），无法归一化`);
+                    }
+                    const inv = 1 / sum;
+                    for (const set of sets) {
+                        for (let c = 0; c < 4; c++) {
+                            const srcIndex = v * 4 + c;
+                            jointIndices[k] = set.joints[srcIndex];
+                            jointWeights[k] = set.weights[srcIndex] * inv;
+                            k++;
+                        }
                     }
                 }
             }
@@ -3887,6 +4219,7 @@ class GLTFModelBuilder {
         const hasTangents = primitives.some(p => p.tangents !== undefined);
         const hasColors = primitives.some(p => p.colors !== undefined);
         const hasColorAlphas = primitives.some(p => p.colorAlphas !== undefined);
+        const singlePrim = primitives.length === 1 ? primitives[0] : undefined;
 
         const uvChannelSet = new Set<number>();
         for (const prim of primitives) {
@@ -3927,30 +4260,57 @@ class GLTFModelBuilder {
         }
 
         const vertices = new Float32Array(totalVertices * 4);
-        const normals = hasNormals ? new Float32Array(totalVertices * 3) : undefined;
-        const tangents = hasTangents ? new Float32Array(totalVertices * 4) : undefined;
-        const colors = hasColors ? new Float32Array(totalVertices * 3) : undefined;
-        const colorAlphas = hasColors && hasColorAlphas ? new Float32Array(totalVertices).fill(1) : undefined;
+        let normals: Float32Array | undefined;
+        let tangents: Float32Array | undefined;
+        if (singlePrim) {
+            // 单图元网格：reader 新分配的法线/切线可直接移交所有权；零拷贝视图则复制一份，
+            // 保持“输出数组不与输入缓冲或其它网格共享可变缓冲区”的契约。
+            normals = singlePrim.normals
+                ? (this.reader.takeOwnedAccessorValue(singlePrim.normals) ? singlePrim.normals : singlePrim.normals.slice())
+                : undefined;
+            tangents = singlePrim.tangents
+                ? (this.reader.takeOwnedAccessorValue(singlePrim.tangents) ? singlePrim.tangents : singlePrim.tangents.slice())
+                : undefined;
+        } else {
+            normals = hasNormals ? new Float32Array(totalVertices * 3) : undefined;
+            tangents = hasTangents ? new Float32Array(totalVertices * 4) : undefined;
+        }
+        // 单图元网格中颜色数组由 parsePrimitive 新建且只属于当前解析结果，可直接接管，
+        // 省去一次整段拷贝；多图元仍需按顶点偏移拼接。
+        const colors = singlePrim
+            ? singlePrim.colors
+            : hasColors ? new Float32Array(totalVertices * 3) : undefined;
+        const colorAlphas = singlePrim
+            ? singlePrim.colorAlphas
+            : hasColors && hasColorAlphas ? new Float32Array(totalVertices).fill(1) : undefined;
         const uvArrays = new Map<number, Float32Array>();
-        for (const channel of uvChannels) uvArrays.set(channel, new Float32Array(totalVertices * 2));
+        if (singlePrim) {
+            for (const channel of uvChannels) {
+                const source = singlePrim.uvs.get(channel)!;
+                uvArrays.set(channel, this.reader.takeOwnedAccessorValue(source) ? source : source.slice());
+            }
+        } else {
+            for (const channel of uvChannels) uvArrays.set(channel, new Float32Array(totalVertices * 2));
+        }
 
         let baseVertex = 0;
         for (const prim of primitives) {
             const vertexCount = prim.vertexCount;
-            for (let v = 0; v < vertexCount; v++) {
-                const src = v * 3;
-                const dst = (baseVertex + v) * 4;
-                vertices[dst] = prim.positions[src];
-                vertices[dst + 1] = prim.positions[src + 1];
-                vertices[dst + 2] = prim.positions[src + 2];
+            const positions = prim.positions;
+            for (let v = 0, src = 0, dst = baseVertex * 4; v < vertexCount; v++, src += 3, dst += 4) {
+                vertices[dst] = positions[src];
+                vertices[dst + 1] = positions[src + 1];
+                vertices[dst + 2] = positions[src + 2];
                 vertices[dst + 3] = 1;
             }
-            if (normals && prim.normals) normals.set(prim.normals, baseVertex * 3);
-            if (tangents && prim.tangents) tangents.set(prim.tangents, baseVertex * 4);
-            if (colors && prim.colors) colors.set(prim.colors, baseVertex * 3);
-            if (colorAlphas && prim.colorAlphas) colorAlphas.set(prim.colorAlphas, baseVertex);
-            for (const [channel, uvs] of prim.uvs) {
-                uvArrays.get(channel)!.set(uvs, baseVertex * 2);
+            if (!singlePrim) {
+                if (normals && prim.normals) normals.set(prim.normals, baseVertex * 3);
+                if (tangents && prim.tangents) tangents.set(prim.tangents, baseVertex * 4);
+                if (colors && prim.colors) colors.set(prim.colors, baseVertex * 3);
+                if (colorAlphas && prim.colorAlphas) colorAlphas.set(prim.colorAlphas, baseVertex);
+                for (const [channel, uvs] of prim.uvs) {
+                    uvArrays.get(channel)!.set(uvs, baseVertex * 2);
+                }
             }
             baseVertex += vertexCount;
         }
@@ -3958,7 +4318,18 @@ class GLTFModelBuilder {
         const primaryChannel = uvChannels.length > 0 ? (uvChannels.includes(0) ? 0 : uvChannels[0]) : undefined;
         const primaryUVs = primaryChannel !== undefined ? uvArrays.get(primaryChannel) : undefined;
 
+        let faceCapacity = 0;
+        for (const prim of primitives) {
+            if (prim.mode === MODE_TRIANGLES) faceCapacity += Math.floor(prim.indices.length / 3);
+            else if (prim.mode === MODE_TRIANGLE_STRIP || prim.mode === MODE_TRIANGLE_FAN) {
+                faceCapacity += Math.max(0, prim.indices.length - 2);
+            }
+        }
         const faces: Face[] = [];
+        // 全部三角面的索引写入同一连续缓冲区，再以 subarray 标出每个面的 3 个索引；
+        // 避免每个三角面都单独分配一个 Uint32Array + ArrayBuffer，同时各面区间互不重叠。
+        const faceIndexBuffer = new Uint32Array(faceCapacity * 3);
+        let faceIndexCursor = 0;
         const points: number[][] = [];
         const lines: number[][] = [];
         const lineMaterials: Array<string | undefined> = [];
@@ -3989,7 +4360,12 @@ class GLTFModelBuilder {
                 const ia = offset + a;
                 const ib = offset + b;
                 const ic = offset + c;
-                const triangleIndices = Uint32Array.of(ia, ib, ic);
+                const base = faceIndexCursor;
+                faceIndexBuffer[base] = ia;
+                faceIndexBuffer[base + 1] = ib;
+                faceIndexBuffer[base + 2] = ic;
+                faceIndexCursor = base + 3;
+                const triangleIndices = faceIndexBuffer.subarray(base, base + 3);
                 const face: any = {
                     vertexIndices: triangleIndices,
                     textureIndices: hasUV ? triangleIndices : EMPTY_INDEX_ARRAY,
@@ -4138,32 +4514,37 @@ class GLTFModelBuilder {
 
         let influences: PrimitiveInfluences | null = null;
         if (hasInfluencesAny) {
-            const offsets = new Uint32Array(totalVertices + 1);
-            const jointIndices = new Uint32Array(totalInfluences);
-            const jointWeights = new Float32Array(totalInfluences);
-            let vertexBase = 0;
-            let influenceCursor = 0;
-            for (const prim of primitives) {
-                if (prim.influences) {
-                    for (let v = 0; v < prim.vertexCount; v++) {
-                        offsets[vertexBase + v] = influenceCursor;
-                        const start = prim.influences.offsets[v];
-                        const end = prim.influences.offsets[v + 1];
-                        for (let k = start; k < end; k++) {
-                            jointIndices[influenceCursor] = prim.influences.jointIndices[k];
-                            jointWeights[influenceCursor] = prim.influences.jointWeights[k];
-                            influenceCursor++;
+            if (singlePrim && singlePrim.influences) {
+                // 单图元的 offsets/jointIndices/jointWeights 已按最终顶点顺序完整构造，直接接管。
+                influences = singlePrim.influences;
+            } else {
+                const offsets = new Uint32Array(totalVertices + 1);
+                const jointIndices = new Uint32Array(totalInfluences);
+                const jointWeights = new Float32Array(totalInfluences);
+                let vertexBase = 0;
+                let influenceCursor = 0;
+                for (const prim of primitives) {
+                    if (prim.influences) {
+                        for (let v = 0; v < prim.vertexCount; v++) {
+                            offsets[vertexBase + v] = influenceCursor;
+                            const start = prim.influences.offsets[v];
+                            const end = prim.influences.offsets[v + 1];
+                            for (let k = start; k < end; k++) {
+                                jointIndices[influenceCursor] = prim.influences.jointIndices[k];
+                                jointWeights[influenceCursor] = prim.influences.jointWeights[k];
+                                influenceCursor++;
+                            }
+                        }
+                    } else {
+                        for (let v = 0; v < prim.vertexCount; v++) {
+                            offsets[vertexBase + v] = influenceCursor;
                         }
                     }
-                } else {
-                    for (let v = 0; v < prim.vertexCount; v++) {
-                        offsets[vertexBase + v] = influenceCursor;
-                    }
+                    vertexBase += prim.vertexCount;
                 }
-                vertexBase += prim.vertexCount;
+                offsets[totalVertices] = influenceCursor;
+                influences = { offsets, jointIndices, jointWeights };
             }
-            offsets[totalVertices] = influenceCursor;
-            influences = { offsets, jointIndices, jointWeights };
         }
         const hasSkinAttributes = primitives.length > 0 && primitives.every(p => p.influences !== null);
 
@@ -4229,28 +4610,85 @@ class GLTFModelBuilder {
      * @param template 图元模板及其蒙皮影响数据。
      * @param skinIndex 节点引用的 glTF 蒙皮索引。
      * @param nodeIndex 引用该蒙皮的节点索引，用于错误定位。
+     * @param reuseTemplateInfluences 是否可直接接管模板的蒙皮数组所有权（单实例网格）。
      * @returns 使用全局骨骼信息与实例权重的蒙皮数据。
      */
-    private buildMeshSkin(template: MeshTemplate, skinIndex: number, nodeIndex: number): SkinInfo {
+    private buildMeshSkin(
+        template: MeshTemplate,
+        skinIndex: number,
+        nodeIndex: number,
+        reuseTemplateInfluences = false
+    ): SkinInfo {
         const skin = this.skins[skinIndex];
         if (!skin) fail(`skin[${skinIndex}]`, "不存在");
         if (!template.hasSkinAttributes || !template.influences) {
             fail(`node[${nodeIndex}]`, `使用 skin[${skinIndex}] 但 mesh[${template.gltfMeshIndex}] 的图元缺少 JOINTS_0/WEIGHTS_0 蒙皮属性`);
         }
         const influences = template.influences;
-        const jointIndices = new Uint32Array(influences.jointIndices.length);
+        const localToGlobal = skin.localToGlobal;
+        const jointCount = influences.jointIndices.length;
+        const jointOffsets = reuseTemplateInfluences ? influences.offsets : influences.offsets.slice();
+        const jointWeights = reuseTemplateInfluences ? influences.jointWeights : influences.jointWeights.slice();
+        const jointIndices = reuseTemplateInfluences
+            ? influences.jointIndices
+            : new Uint32Array(jointCount);
+        // 常见 skin 的局部关节到全局槽位是连续等差数列（每个 skin 依次分配连续槽位）；
+        // 这种情况只需越界校验与常量偏移，省去逐元素数组查表。
+        const localJointCount = localToGlobal.length;
+        let affineBase = localJointCount > 0 ? localToGlobal[0] : 0;
+        let affine = true;
+        for (let j = 1; j < localJointCount; j++) {
+            if (localToGlobal[j] !== affineBase + j) {
+                affine = false;
+                break;
+            }
+        }
+        if (affine) {
+            const source = influences.jointIndices;
+            const sourceLimit = source.length;
+            if (reuseTemplateInfluences && affineBase === 0) {
+                for (let k = 0; k < sourceLimit; k++) {
+                    const localIndex = source[k];
+                    if (localIndex >= localJointCount) {
+                        fail(`node[${nodeIndex}]`, `mesh[${template.gltfMeshIndex}] 的 JOINTS 索引 ${localIndex} 越界（skin[${skinIndex}].joints 共 ${localJointCount} 个）`);
+                    }
+                }
+            } else if (affineBase === 0) {
+                for (let k = 0; k < sourceLimit; k++) {
+                    const localIndex = source[k];
+                    if (localIndex >= localJointCount) {
+                        fail(`node[${nodeIndex}]`, `mesh[${template.gltfMeshIndex}] 的 JOINTS 索引 ${localIndex} 越界（skin[${skinIndex}].joints 共 ${localJointCount} 个）`);
+                    }
+                    jointIndices[k] = localIndex;
+                }
+            } else {
+                for (let k = 0; k < sourceLimit; k++) {
+                    const localIndex = source[k];
+                    if (localIndex >= localJointCount) {
+                        fail(`node[${nodeIndex}]`, `mesh[${template.gltfMeshIndex}] 的 JOINTS 索引 ${localIndex} 越界（skin[${skinIndex}].joints 共 ${localJointCount} 个）`);
+                    }
+                    jointIndices[k] = localIndex + affineBase;
+                }
+            }
+            return {
+                joints: this.globalJointInfos.map(joint => ({ ...joint })),
+                jointOffsets,
+                jointIndices,
+                jointWeights
+            };
+        }
         for (let k = 0; k < jointIndices.length; k++) {
             const localIndex = influences.jointIndices[k];
-            if (localIndex >= skin.localToGlobal.length) {
-                fail(`node[${nodeIndex}]`, `mesh[${template.gltfMeshIndex}] 的 JOINTS 索引 ${localIndex} 越界（skin[${skinIndex}].joints 共 ${skin.localToGlobal.length} 个）`);
+            if (localIndex >= localJointCount) {
+                fail(`node[${nodeIndex}]`, `mesh[${template.gltfMeshIndex}] 的 JOINTS 索引 ${localIndex} 越界（skin[${skinIndex}].joints 共 ${localJointCount} 个）`);
             }
-            jointIndices[k] = skin.localToGlobal[localIndex];
+            jointIndices[k] = localToGlobal[localIndex];
         }
         return {
             joints: this.globalJointInfos.map(joint => ({ ...joint })),
-            jointOffsets: influences.offsets.slice(),
+            jointOffsets,
             jointIndices,
-            jointWeights: influences.jointWeights.slice()
+            jointWeights
         };
     }
 
@@ -4293,7 +4731,8 @@ class GLTFModelBuilder {
         this.outputAttributeBytes += addAttributeBytes;
         // 仅被单个节点实例化的 mesh 可直接接管模板，避免常见单实例场景复制全部顶点/面数组；
         // 多实例共享同一 glTF mesh 时保持模板不可变，为每个实例独立 clone。
-        const clone: any = (this.meshInstanceCounts.get(meta.index) ?? 1) <= 1
+        const singleInstance = (this.meshInstanceCounts.get(meta.index) ?? 1) <= 1;
+        const clone: any = singleInstance
             ? template.mesh
             : cloneMesh(template.mesh, template.mesh.name);
 
@@ -4306,7 +4745,7 @@ class GLTFModelBuilder {
 
         let meshWorldTransform: Float32Array;
         if (skinIndex !== undefined) {
-            clone.skin = this.buildMeshSkin(template, skinIndex, nodeIndex);
+            clone.skin = this.buildMeshSkin(template, skinIndex, nodeIndex, singleInstance);
             meshWorldTransform = identityMat4();
         } else {
             meshWorldTransform = cloneMat4(worldTransform);
@@ -4591,25 +5030,50 @@ class GLTFModelBuilder {
                     fail(`${sctx}.input`, `accessor[${inputAccessor}] 类型必须为 SCALAR`);
                 }
                 const inputData = this.reader.readAccessor(inputAccessor);
-                const times = new Float32Array(inputLayout.count);
-                for (let i = 0; i < inputLayout.count; i++) {
-                    const t = Number(inputData[i]);
-                    if (!Number.isFinite(t)) fail(`${sctx}.input`, `accessor[${inputAccessor}] 包含非有限时间`);
-                    if (t < 0) fail(`${sctx}.input`, `时间值不能为负（索引 ${i}: ${t}）`);
-                    if (i > 0 && t < times[i - 1]) {
-                        fail(`${sctx}.input`, `时间关键帧必须非递减（索引 ${i}: ${t} < ${times[i - 1]}）`);
+                // 已打包的 FLOAT accessor 在 reader 中就是零拷贝 Float32Array 视图；
+                // 校验通过后直接复用为通道 times，避免再复制/逐元素写入一份完全相同的数据。
+                let times: Float32Array;
+                if (inputData instanceof Float32Array && inputData.length === inputLayout.count) {
+                    times = inputData;
+                    for (let i = 0; i < inputLayout.count; i++) {
+                        const t = times[i];
+                        if (!Number.isFinite(t)) fail(`${sctx}.input`, `accessor[${inputAccessor}] 包含非有限时间`);
+                        if (t < 0) fail(`${sctx}.input`, `时间值不能为负（索引 ${i}: ${t}）`);
+                        if (i > 0 && t < times[i - 1]) {
+                            fail(`${sctx}.input`, `时间关键帧必须非递减（索引 ${i}: ${t} < ${times[i - 1]}）`);
+                        }
                     }
-                    times[i] = t;
+                } else {
+                    times = new Float32Array(inputLayout.count);
+                    for (let i = 0; i < inputLayout.count; i++) {
+                        const t = Number(inputData[i]);
+                        if (!Number.isFinite(t)) fail(`${sctx}.input`, `accessor[${inputAccessor}] 包含非有限时间`);
+                        if (t < 0) fail(`${sctx}.input`, `时间值不能为负（索引 ${i}: ${t}）`);
+                        if (i > 0 && t < times[i - 1]) {
+                            fail(`${sctx}.input`, `时间关键帧必须非递减（索引 ${i}: ${t} < ${times[i - 1]}）`);
+                        }
+                        times[i] = t;
+                    }
                 }
                 const outputLayout = this.reader.getLayout(outputAccessor);
                 const outputData = this.reader.readAccessor(outputAccessor);
-                const values = new Float32Array(outputLayout.totalComponents);
-                for (let i = 0; i < values.length; i++) {
-                    const value = Number(outputData[i]);
-                    if (!Number.isFinite(value)) {
-                        fail(`${sctx}.output`, `accessor[${outputAccessor}] 包含非有限数值（组件 ${i}）`);
+                let values: Float32Array;
+                if (outputData instanceof Float32Array && outputData.length === outputLayout.totalComponents) {
+                    values = outputData;
+                    for (let i = 0; i < values.length; i++) {
+                        if (!Number.isFinite(values[i])) {
+                            fail(`${sctx}.output`, `accessor[${outputAccessor}] 包含非有限数值（组件 ${i}）`);
+                        }
                     }
-                    values[i] = value;
+                } else {
+                    values = new Float32Array(outputLayout.totalComponents);
+                    for (let i = 0; i < values.length; i++) {
+                        const value = Number(outputData[i]);
+                        if (!Number.isFinite(value)) {
+                            fail(`${sctx}.output`, `accessor[${outputAccessor}] 包含非有限数值（组件 ${i}）`);
+                        }
+                        values[i] = value;
+                    }
                 }
                 const decoded: DecodedSampler = {
                     interpolation: interpolation as DecodedSampler["interpolation"],
@@ -4831,7 +5295,11 @@ class GLTFModelBuilder {
                         }
                     }
                 } else {
-                    registerKey(`node:${nodeIndex}:${path}`, cctx, `node[${nodeIndex}].${path}`);
+                    const targetKey = `node:${nodeIndex}:${path}`;
+                    if (usedTargetKeys.has(targetKey)) {
+                        fail(cctx, `同一动画对 node[${nodeIndex}].${path} 定义了重复/重叠通道`);
+                    }
+                    usedTargetKeys.add(targetKey);
                 }
                 let channelMap = grouped.get(nodeIndex);
                 if (!channelMap) {
@@ -4853,76 +5321,122 @@ class GLTFModelBuilder {
                 maxTime = Math.max(maxTime, sampler.times[sampler.times.length - 1]);
             }
 
-            const transformKeyframes: Keyframe[] = [];
-            const nodeKeyframes: NodeKeyframe[] = [];
             const morphTracks: MorphWeightTrack[] = [];
             const boneTracks: AnimationBoneTrack[] = [];
             const nodeTracks: AnimationNodeTrack[] = [];
-            const nodeIndices = [...new Set<number>([...grouped.keys(), ...pointerWeights.keys()])].sort((x, y) => x - y);
+            let hasLegacyBoneKeyframes = false;
+            let hasLegacyNodeKeyframes = false;
+            const nodeIndices: number[] = [];
+            if (pointerWeights.size === 0) {
+                for (const key of grouped.keys()) nodeIndices.push(key);
+            } else {
+                const seenNodeIndices = new Set<number>();
+                for (const key of grouped.keys()) {
+                    seenNodeIndices.add(key);
+                    nodeIndices.push(key);
+                }
+                for (const key of pointerWeights.keys()) {
+                    if (!seenNodeIndices.has(key)) nodeIndices.push(key);
+                }
+            }
+            nodeIndices.sort((x, y) => x - y);
+            const nodesForLookup = this.nodes;
+            const jointNodeToGlobals = this.jointNodeToGlobals;
+            const noJointGlobals: number[] = [];
+            /** 供旧式关键帧与权重轨道惰性物化时重建该节点的全部通道（TRS 后接 weights）。 */
+            const collectNodeChannels =
+                /**
+                 * 收集指定节点在本动画中的 TRS 与 weights 通道，顺序与原实现一致。
+                 * @param nodeIndex 节点索引。
+                 * @returns 新数组；仅在惰性物化路径调用。
+                 */
+                (nodeIndex: number): RawAnimationChannel[] => {
+                const channels: RawAnimationChannel[] = [];
+                const channelMap = grouped.get(nodeIndex);
+                let coreWeights: RawAnimationChannel | undefined;
+                if (channelMap) {
+                    for (const ch of channelMap.values()) {
+                        if (ch.path === "weights") coreWeights = ch;
+                        else channels.push(ch);
+                    }
+                }
+                if (coreWeights) channels.push(coreWeights);
+                const pointer = pointerWeights.get(nodeIndex);
+                if (pointer?.full) channels.push(pointer.full);
+                if (pointer?.elements) {
+                    for (const el of pointer.elements.values()) channels.push(el);
+                }
+                return channels;
+            };
+            let mergedTimesCache: Map<number, number[]> | undefined;
+            /** 惰性合并指定节点的时间线并在本动画内缓存。 */
+            const getMergedTimesForNode =
+                /**
+                 * @param nodeIndex 节点索引。
+                 * @returns 去重排序后的合并时间点。
+                 */
+                (nodeIndex: number): number[] => {
+                let times = mergedTimesCache?.get(nodeIndex);
+                if (times === undefined) {
+                    times = mergeChannelTimes(collectNodeChannels(nodeIndex));
+                    (mergedTimesCache ??= new Map<number, number[]>()).
+                        set(nodeIndex, times);
+                }
+                return times;
+            };
 
             for (const nodeIndex of nodeIndices) {
-                const channelMap = grouped.get(nodeIndex) ?? new Map<ChannelPath, RawAnimationChannel>();
+                const channelMap = grouped.get(nodeIndex);
                 const pw = pointerWeights.get(nodeIndex);
-                const trsChannels: RawAnimationChannel[] = [...channelMap.values()].filter(ch => ch.path !== "weights");
-                const weightChannels: RawAnimationChannel[] = [];
-                const coreWeights = channelMap.get("weights");
-                if (coreWeights) weightChannels.push(coreWeights);
-                if (pw?.full) weightChannels.push(pw.full);
-                if (pw?.elements) {
-                    for (const el of pw.elements.values()) weightChannels.push(el);
-                }
-                const allChannels = [...trsChannels, ...weightChannels];
-                const times = mergeChannelTimes(allChannels);
-                if (times.length === 0) continue;
-                const node = this.nodes[nodeIndex];
-                const translationChannel = channelMap.get("translation");
-                const rotationChannel = channelMap.get("rotation");
-                const scaleChannel = channelMap.get("scale");
+                const coreWeights = channelMap?.get("weights");
+                const node = nodesForLookup[nodeIndex];
+                const translationChannel = channelMap?.get("translation");
+                const rotationChannel = channelMap?.get("rotation");
+                const scaleChannel = channelMap?.get("scale");
                 const hasTRS = translationChannel !== undefined || rotationChannel !== undefined || scaleChannel !== undefined;
 
                 if (hasTRS) {
-                    const channelSet: AnimationChannelSet = {
-                        restTranslation: node.rest.translation,
-                        restRotation: node.rest.rotation,
-                        restScale: node.rest.scale
+                    const restTranslation = node.rest.translation;
+                    const restRotation = node.rest.rotation;
+                    const restScale = node.rest.scale;
+                    const translationData = translationChannel ? channelToData(translationChannel) : undefined;
+                    const rotationData = rotationChannel ? channelToData(rotationChannel) : undefined;
+                    const scaleData = scaleChannel ? channelToData(scaleChannel) : undefined;
+                    const nodeTrack: AnimationNodeTrack = {
+                        nodeIndex,
+                        nodeId: String(nodeIndex),
+                        restTranslation,
+                        restRotation,
+                        restScale
                     };
-                    if (translationChannel) channelSet.translation = channelToData(translationChannel);
-                    if (rotationChannel) channelSet.rotation = channelToData(rotationChannel);
-                    if (scaleChannel) channelSet.scale = channelToData(scaleChannel);
-                    nodeTracks.push({ nodeIndex, nodeId: String(nodeIndex), ...channelSet });
+                    if (translationData) nodeTrack.translation = translationData;
+                    if (rotationData) nodeTrack.rotation = rotationData;
+                    if (scaleData) nodeTrack.scale = scaleData;
+                    nodeTracks.push(nodeTrack);
                     const jointGlobalIndices = node.jointIndex >= 0
-                        ? (this.jointNodeToGlobals.get(nodeIndex) ?? [node.jointIndex])
-                        : [];
+                        ? (jointNodeToGlobals.get(nodeIndex) ?? [node.jointIndex])
+                        : noJointGlobals;
                     for (const boneIndex of jointGlobalIndices) {
-                        boneTracks.push({ boneIndex, ...channelSet });
+                        const boneTrack: AnimationBoneTrack = {
+                            boneIndex,
+                            restTranslation,
+                            restRotation,
+                            restScale
+                        };
+                        if (translationData) boneTrack.translation = translationData;
+                        if (rotationData) boneTrack.rotation = rotationData;
+                        if (scaleData) boneTrack.scale = scaleData;
+                        boneTracks.push(boneTrack);
                     }
-                    for (const time of times) {
-                        const t = translationChannel
-                            ? sampleChannel(translationChannel, time, 3)
-                            : node.rest.translation;
-                        const r = rotationChannel
-                            ? sampleChannel(rotationChannel, time, 4)
-                            : node.rest.rotation;
-                        const s = scaleChannel
-                            ? sampleChannel(scaleChannel, time, 3)
-                            : node.rest.scale;
-                        const transform = trsMat4(t, r, s);
-                        if (node.jointIndex >= 0) {
-                            for (const boneIndex of jointGlobalIndices) {
-                                transformKeyframes.push({ boneIndex, time, transform });
-                            }
-                        } else {
-                            nodeKeyframes.push({
-                                nodeIndex,
-                                nodeId: String(nodeIndex),
-                                time,
-                                transform
-                            });
-                        }
+                    if (node.jointIndex >= 0) {
+                        if (jointGlobalIndices.length > 0) hasLegacyBoneKeyframes = true;
+                    } else {
+                        hasLegacyNodeKeyframes = true;
                     }
                 }
 
-                if (weightChannels.length > 0 && node.gltfMesh !== undefined) {
+                if ((coreWeights !== undefined || pw?.full !== undefined || (pw?.elements && pw.elements.size > 0)) &&
+                    node.gltfMesh !== undefined) {
                     const meta = this.getMeshMeta(node.gltfMesh);
                     const targetCount = meta.targetCount;
                     const outputNode = this.sceneNodes[nodeIndex] as any;
@@ -4937,20 +5451,28 @@ class GLTFModelBuilder {
                  */
                 (targetIndex: number, channel: RawAnimationChannel): void => {
                 const targetName = meta.targetNames?.[targetIndex];
-                const valuesAtTimes = times.map(time => {
-                    const sampled = sampleChannel(channel, time, channel.componentCount);
-                    // 单元素指针通道（/nodes/{i}/weights/{j}）自身就是 1 分量，
-                    // 目标下标只用于多分量 weights 数组通道。
-                    return sampled[channel.componentCount === 1 ? 0 : targetIndex];
-                });
                         const track: MorphWeightTrack = {
                             channelId: `${nodeIndex}:weights:${targetIndex}`,
                             channel: targetName ?? `target_${targetIndex}`,
-                            keyframes: times.map((time, i) => ({ time, weight: valuesAtTimes[i] })),
+                            keyframes: undefined as any,
                             channelData: channel.componentCount === 1
                                 ? channelToData(channel)
                                 : weightChannelForTarget(channel, targetIndex)
                         };
+                        defineLazyProperty(track, "keyframes", () => {
+                            const times = getMergedTimesForNode(nodeIndex);
+                            const keyframes: Array<{ time: number; weight: number }> = [];
+                            for (const time of times) {
+                                const sampled = sampleChannel(channel, time, channel.componentCount);
+                                // 单元素指针通道（/nodes/{i}/weights/{j}）自身就是 1 分量，
+                                // 目标下标只用于多分量 weights 数组通道。
+                                keyframes.push({
+                                    time,
+                                    weight: sampled[channel.componentCount === 1 ? 0 : targetIndex]
+                                });
+                            }
+                            return keyframes;
+                        });
                         (track as any).nodeIndex = nodeIndex;
                         (track as any).targetIndex = targetIndex;
                         (track as any).gltfMeshIndex = node.gltfMesh;
@@ -4987,8 +5509,67 @@ class GLTFModelBuilder {
                 }
             }
 
-            transformKeyframes.sort((x, y) => (x.time - y.time) || (x.boneIndex - y.boneIndex));
-            nodeKeyframes.sort((x, y) => (x.time - y.time) || (x.nodeIndex - y.nodeIndex));
+            // 旧式 keyframes/nodeKeyframes 仅为兼容消费者保留：这里只登记惰性求值来源，
+            // 首次读取对应字段时才合并时间线并采样生成矩阵。
+            let legacyKeyframesCache: {
+                /** 骨骼关键帧。 */
+                keyframes: Keyframe[];
+                /** 非骨骼节点关键帧。 */
+                nodeKeyframes: NodeKeyframe[];
+            } | undefined;
+            const materializeLegacyKeyframes = (): {
+                /** 骨骼关键帧。 */
+                keyframes: Keyframe[];
+                /** 非骨骼节点关键帧。 */
+                nodeKeyframes: NodeKeyframe[];
+            } => {
+                if (legacyKeyframesCache) return legacyKeyframesCache;
+                const keyframes: Keyframe[] = [];
+                const nodeKeyframes: NodeKeyframe[] = [];
+                for (const legacyNodeIndex of nodeIndices) {
+                    const channelMap = grouped.get(legacyNodeIndex);
+                    const translationChannel = channelMap?.get("translation");
+                    const rotationChannel = channelMap?.get("rotation");
+                    const scaleChannel = channelMap?.get("scale");
+                    if (translationChannel === undefined && rotationChannel === undefined && scaleChannel === undefined) {
+                        continue;
+                    }
+                    const node = nodesForLookup[legacyNodeIndex];
+                    const times = mergeChannelTimes(collectNodeChannels(legacyNodeIndex));
+                    const isJointNode = node.jointIndex >= 0;
+                    const jointGlobalIndices = isJointNode
+                        ? (jointNodeToGlobals.get(legacyNodeIndex) ?? [node.jointIndex])
+                        : undefined;
+                    for (const time of times) {
+                        const t = translationChannel
+                            ? sampleChannel(translationChannel, time, 3)
+                            : node.rest.translation;
+                        const r = rotationChannel
+                            ? sampleChannel(rotationChannel, time, 4)
+                            : node.rest.rotation;
+                        const s = scaleChannel
+                            ? sampleChannel(scaleChannel, time, 3)
+                            : node.rest.scale;
+                        const transform = trsMat4(t, r, s);
+                        if (jointGlobalIndices) {
+                            for (const boneIndex of jointGlobalIndices) {
+                                keyframes.push({ boneIndex, time, transform });
+                            }
+                        } else {
+                            nodeKeyframes.push({
+                                nodeIndex: legacyNodeIndex,
+                                nodeId: String(legacyNodeIndex),
+                                time,
+                                transform
+                            });
+                        }
+                    }
+                }
+                keyframes.sort((x, y) => (x.time - y.time) || (x.boneIndex - y.boneIndex));
+                nodeKeyframes.sort((x, y) => (x.time - y.time) || (x.nodeIndex - y.nodeIndex));
+                legacyKeyframesCache = { keyframes, nodeKeyframes };
+                return legacyKeyframesCache;
+            };
             const clipName = uniqueName(
                 animationName && animationName.length > 0 ? animationName : `Animation_${a}`,
                 usedNames
@@ -5026,7 +5607,7 @@ class GLTFModelBuilder {
                     targetId: targetInfo.targetId,
                     ...(targetInfo.targetName !== undefined ? { targetName: targetInfo.targetName } : {}),
                     property: res.property,
-                    keyframes: samplePropertyKeyframes(input, channelData.times),
+                    keyframes: undefined as any,
                     ...(res.nodeIndex !== undefined ? { nodeIndex: res.nodeIndex } : {}),
                     ...(res.materialIndex !== undefined ? { materialIndex: res.materialIndex } : {}),
                     ...(res.cameraIndex !== undefined ? { cameraIndex: res.cameraIndex } : {}),
@@ -5036,6 +5617,9 @@ class GLTFModelBuilder {
                     ...(res.staticValue !== undefined ? { staticValue: res.staticValue } : {}),
                     ...(res.weightTargetCount !== undefined ? { weightTargetCount: res.weightTargetCount } : {})
                 };
+                defineLazyProperty(track, "keyframes", () =>
+                    samplePropertyKeyframes(input, channelData.times)
+                );
                 propertyTracks.push(track);
                 this.animationPointerTotal++;
                 this.animationPointerSummary.push({
@@ -5058,9 +5642,13 @@ class GLTFModelBuilder {
             const clip: AnimationClip = {
                 name: clipName,
                 duration: clipDuration,
-                keyframes: transformKeyframes
+                keyframes: undefined as any
             };
-            if (nodeKeyframes.length > 0) clip.nodeKeyframes = nodeKeyframes;
+            defineLazyProperty(clip, "keyframes", () => materializeLegacyKeyframes().keyframes);
+            if (hasLegacyNodeKeyframes) {
+                defineLazyProperty(clip, "nodeKeyframes", () => materializeLegacyKeyframes().nodeKeyframes);
+            }
+            if (hasLegacyBoneKeyframes) markKeyframesDerivedFromTracks(clip);
             if (morphTracks.length > 0) clip.morphWeightTracks = morphTracks;
             if (boneTracks.length > 0) clip.boneTracks = boneTracks;
             if (nodeTracks.length > 0) clip.nodeTracks = nodeTracks;
@@ -5785,7 +6373,7 @@ export class GLTFLoader {
             prefetched,
             isDataUri(url) ? undefined : (basenameFromPath(url) || "GLTFModel")
         );
-        return builder.build();
+        return builder.buildAsync(sourceOptions.signal);
     }
 }
 

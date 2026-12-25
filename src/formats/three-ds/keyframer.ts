@@ -33,10 +33,14 @@ import type {
     NodeKeyframe,
     PropertyAnimationTrack
 } from "../../core/animation-utils.js";
+import { defineLazyProperty } from "../../core/lazy-property.js";
 import { multiplyMat4, trsMat4 } from "../../utils/transform.js";
 
 export type Vec3 = [number, number, number];
 export type Quat = [number, number, number, number];
+
+/** 无关键帧向量求值时复用的只读零向量。 */
+const ZERO_VEC3: Vec3 = [0, 0, 0];
 
 const KF = Object.freeze({
     HEADER: 0xb00a,
@@ -1446,15 +1450,63 @@ function evaluateVecCore(
     frame: number,
     fallback: Vec3
 ): Vec3 {
-    if (keys.length === 0) return [fallback[0], fallback[1], fallback[2]];
+    const out: Vec3 = [0, 0, 0];
+    evaluateVecCoreInto(keys, ds, dd, eased, repeat, frame, fallback, out, 0);
+    return out;
+}
+
+/**
+ * 在指定帧求值向量 TCB/ease 曲线并直接写入目标数组，避免逐帧创建临时 Vec3。
+ * @param keys 规范化后的向量关键帧。
+ * @param ds 各 key 的入切线数组。
+ * @param dd 各 key 的出切线数组。
+ * @param eased 是否应用 ease 缓动。
+ * @param repeat 是否按周期回绕帧号。
+ * @param frame 待求值的帧号。
+ * @param fallback 没有 key 时使用的备用向量。
+ * @param out 接收三个分量的目标数组。
+ * @param offset 写入 out 的起始偏移。
+ * @returns 无返回值；结果写入 out[offset..offset+3)。
+ */
+function evaluateVecCoreInto(
+    keys: KfVec3Key[],
+    ds: Vec3[],
+    dd: Vec3[],
+    eased: boolean,
+    repeat: boolean,
+    frame: number,
+    fallback: Vec3,
+    out: Float32Array | Vec3 | number[],
+    offset: number
+): void {
+    if (keys.length === 0) {
+        out[offset] = fallback[0];
+        out[offset + 1] = fallback[1];
+        out[offset + 2] = fallback[2];
+        return;
+    }
     const resolved = resolveTrackFrame(repeat, keys, frame);
     if (keys.length === 1 || resolved <= keys[0].frame) {
-        return [keys[0].value[0], keys[0].value[1], keys[0].value[2]];
+        const value = keys[0].value;
+        out[offset] = value[0];
+        out[offset + 1] = value[1];
+        out[offset + 2] = value[2];
+        return;
     }
     const last = keys[keys.length - 1];
-    if (resolved >= last.frame) return [last.value[0], last.value[1], last.value[2]];
+    if (resolved >= last.frame) {
+        out[offset] = last.value[0];
+        out[offset + 1] = last.value[1];
+        out[offset + 2] = last.value[2];
+        return;
+    }
     const segment = findSegment(keys, resolved);
-    if (!segment) return [last.value[0], last.value[1], last.value[2]];
+    if (!segment) {
+        out[offset] = last.value[0];
+        out[offset + 1] = last.value[1];
+        out[offset + 2] = last.value[2];
+        return;
+    }
     const left = keys[segment.index];
     const right = keys[segment.index + 1];
     const u = eased
@@ -1466,13 +1518,11 @@ function evaluateVecCore(
     const h10 = u3 - 2 * u2 + u;
     const h01 = -2 * u3 + 3 * u2;
     const h11 = u3 - u2;
-    const out: Vec3 = [0, 0, 0];
     const outTangent = dd[segment.index];
     const inTangent = ds[segment.index + 1];
     for (let j = 0; j < 3; j++) {
-        out[j] = h00 * left.value[j] + h10 * outTangent[j] + h01 * right.value[j] + h11 * inTangent[j];
+        out[offset + j] = h00 * left.value[j] + h10 * outTangent[j] + h01 * right.value[j] + h11 * inTangent[j];
     }
-    return out;
 }
 
 /**
@@ -2603,10 +2653,17 @@ function makeVecChannel(evalData: VecEval, fps: number, durationFrames: number):
     const times = Float32Array.from(frames, frame => frame / fps);
     const values = new Float32Array(frames.length * 3);
     for (let i = 0; i < frames.length; i++) {
-        const value = evaluateVec(evalData, frames[i], [0, 0, 0]);
-        values[i * 3] = value[0];
-        values[i * 3 + 1] = value[1];
-        values[i * 3 + 2] = value[2];
+        evaluateVecCoreInto(
+            evalData.keys,
+            evalData.ds,
+            evalData.dd,
+            evalData.eased,
+            evalData.repeat,
+            frames[i],
+            ZERO_VEC3,
+            values,
+            i * 3
+        );
     }
     return attachChannelMetadata(
         { times, values, componentCount: 3, interpolation: "LINEAR" },
@@ -2711,16 +2768,21 @@ function makeRotChannel(evalData: RotEval, fps: number, durationFrames = 0): Ani
  * @returns 升序且去重后的时间数组（秒）。
  */
 function unionChannelTimes(channels: AnimationChannelData[]): number[] {
-    const all: number[] = [];
+    let total = 0;
+    for (const channel of channels) total += channel.times.length;
+    const all = new Array<number>(total);
+    let position = 0;
     for (const channel of channels) {
-        for (let i = 0; i < channel.times.length; i++) all.push(channel.times[i]);
+        for (let i = 0; i < channel.times.length; i++) all[position++] = channel.times[i];
     }
     all.sort((a, b) => a - b);
-    const out: number[] = [];
-    for (const time of all) {
-        if (out.length === 0 || time - out[out.length - 1] > 1e-7) out.push(time);
+    let outLength = 0;
+    for (let i = 0; i < all.length; i++) {
+        const time = all[i];
+        if (outLength === 0 || time - all[outLength - 1] > 1e-7) all[outLength++] = time;
     }
-    return out;
+    all.length = outLength;
+    return all;
 }
 
 /**
@@ -3011,7 +3073,22 @@ export function finalizeKeyframer(kf: ParsedKeyframer, fps = 30): FinalizedKeyfr
     for (let i = 0; i < kf.nodes.length; i++) computeWorld(i, []);
 
     const nodeTracks: AnimationNodeTrack[] = [];
-    const nodeKeyframes: NodeKeyframe[] = [];
+    const nodeKeyframeSources: Array<{
+        /** 节点在 Keyframer 节点列表中的索引。 */
+        nodeIndex: number;
+        /** 节点标识。 */
+        nodeId: string;
+        /** 该节点的动画通道集合。 */
+        channels: AnimationChannelData[];
+        /** 该节点缓存的原始轨道求值上下文。 */
+        cache: any;
+        /** 缺失通道时回落的静态平移。 */
+        translation: Vec3;
+        /** 缺失通道时回落的静态旋转。 */
+        rotation: Quat;
+        /** 缺失通道时回落的静态缩放。 */
+        scale: Vec3;
+    }> = [];
     const propertyTracks: PropertyAnimationTrack[] = [];
     const morphWeightTracks: MorphWeightTrack[] = [];
     const morphTrackNodes: string[] = [];
@@ -3070,19 +3147,16 @@ export function finalizeKeyframer(kf: ParsedKeyframer, fps = 30): FinalizedKeyfr
                 restScale: restScales[i],
                 ...channelSet
             } as AnimationNodeTrack);
-            const times = unionChannelTimes(channels);
-            for (const time of times) {
-                const frame = time * fps;
-                const translation = cache.pos ? evaluateVec(cache.pos, frame, [0, 0, 0]) : poses[i].translation;
-                const rotation = cache.rot ? evaluateRot(cache.rot, frame) : poses[i].rotation;
-                const scale = cache.scl ? evaluateVec(cache.scl, frame, [1, 1, 1]) : poses[i].scale;
-                nodeKeyframes.push({
-                    nodeIndex: i,
-                    nodeId: String(node.nodeId),
-                    time,
-                    transform: trsMat4(translation, rotation, scale)
-                });
-            }
+            // 旧式 nodeKeyframes 首次读取时再按通道并集时间采样生成。
+            nodeKeyframeSources.push({
+                nodeIndex: i,
+                nodeId: String(node.nodeId),
+                channels,
+                cache,
+                translation: poses[i].translation,
+                rotation: poses[i].rotation,
+                scale: poses[i].scale
+            });
         }
         if (node.hide && node.hide.keys.length > 0) {
             const hiddenTrack: PropertyAnimationTrack = {
@@ -3114,8 +3188,9 @@ export function finalizeKeyframer(kf: ParsedKeyframer, fps = 30): FinalizedKeyfr
                 targetId: String(node.nodeId),
                 targetName: node.displayName,
                 property,
-                keyframes: channelToPropertyKeyframes(channel)
+                keyframes: undefined as any
             };
+            defineLazyProperty(propertyTrack, "keyframes", () => channelToPropertyKeyframes(channel));
             (propertyTrack as any).targetIndex = i;
             (propertyTrack as any).channelData = channel;
             if (unit) (propertyTrack as any).unit = unit;
@@ -3134,8 +3209,9 @@ export function finalizeKeyframer(kf: ParsedKeyframer, fps = 30): FinalizedKeyfr
                 targetId: String(node.nodeId),
                 targetName: node.displayName,
                 property: "color",
-                keyframes: channelToPropertyKeyframes(channel)
+                keyframes: undefined as any
             };
+            defineLazyProperty(propertyTrack, "keyframes", () => channelToPropertyKeyframes(channel));
             (propertyTrack as any).targetIndex = i;
             (propertyTrack as any).channelData = channel;
             (propertyTrack as any).unit = "rgb01";
@@ -3168,16 +3244,18 @@ export function finalizeKeyframer(kf: ParsedKeyframer, fps = 30): FinalizedKeyfr
                 };
                 const evalData = buildScalarEval(syntheticTrack, staticFrame, "morph");
                 const channel = makeScalarChannel(evalData, fps, provisionalDurationFrames, target);
-                const keyframes = channelToPropertyKeyframes(channel).map(item => ({
-                    time: item.time,
-                    weight: item.value[0]
-                }));
                 const weightTrack: MorphWeightTrack = {
                     channelId: `${node.nodeId}:morph:${target}`,
                     channel: target,
-                    keyframes,
+                    keyframes: undefined as any,
                     channelData: channel
                 };
+                defineLazyProperty(weightTrack, "keyframes", () =>
+                    channelToPropertyKeyframes(channel).map(item => ({
+                        time: item.time,
+                        weight: item.value[0]
+                    }))
+                );
                 (weightTrack as any).nodeIndex = i;
                 (weightTrack as any).nodeId = String(node.nodeId);
                 (weightTrack as any).nodeName = node.displayName;
@@ -3189,8 +3267,14 @@ export function finalizeKeyframer(kf: ParsedKeyframer, fps = 30): FinalizedKeyfr
                     targetId: String(node.nodeId),
                     targetName: node.displayName,
                     property: `morphWeight:${target}`,
-                    keyframes: keyframes.map(item => ({ time: item.time, value: [item.weight] }))
+                    keyframes: undefined as any
                 };
+                defineLazyProperty(propertyTrack, "keyframes", () =>
+                    channelToPropertyKeyframes(channel).map(item => ({
+                        time: item.time,
+                        value: [item.value[0]]
+                    }))
+                );
                 (propertyTrack as any).targetIndex = i;
                 (propertyTrack as any).channelData = channel;
                 (propertyTrack as any).morphTarget = target;
@@ -3200,7 +3284,35 @@ export function finalizeKeyframer(kf: ParsedKeyframer, fps = 30): FinalizedKeyfr
             }
         }
     }
-    nodeKeyframes.sort((a, b) => a.time - b.time || a.nodeIndex - b.nodeIndex);
+    let nodeKeyframesCache: NodeKeyframe[] | undefined;
+    const materializeNodeKeyframes = (): NodeKeyframe[] => {
+        if (nodeKeyframesCache) return nodeKeyframesCache;
+        const out: NodeKeyframe[] = [];
+        for (const source of nodeKeyframeSources) {
+            const times = unionChannelTimes(source.channels);
+            for (const time of times) {
+                const frame = time * fps;
+                const translation = source.cache.pos
+                    ? evaluateVec(source.cache.pos, frame, [0, 0, 0])
+                    : source.translation;
+                const rotation = source.cache.rot
+                    ? evaluateRot(source.cache.rot, frame)
+                    : source.rotation;
+                const scale = source.cache.scl
+                    ? evaluateVec(source.cache.scl, frame, [1, 1, 1])
+                    : source.scale;
+                out.push({
+                    nodeIndex: source.nodeIndex,
+                    nodeId: source.nodeId,
+                    time,
+                    transform: trsMat4(translation, rotation, scale)
+                });
+            }
+        }
+        out.sort((a, b) => a.time - b.time || a.nodeIndex - b.nodeIndex);
+        nodeKeyframesCache = out;
+        return out;
+    };
     const durationFrames = (() => {
         if (kf.segment) return Math.max(kf.segment.end, maxKeyFrame);
         if (kf.frames !== undefined) return Math.max(kf.frames, maxKeyFrame);
@@ -3214,8 +3326,9 @@ export function finalizeKeyframer(kf: ParsedKeyframer, fps = 30): FinalizedKeyfr
             duration,
             keyframes: [],
             nodeTracks,
-            nodeKeyframes
+            nodeKeyframes: undefined as any
         };
+        defineLazyProperty(clip, "nodeKeyframes", materializeNodeKeyframes);
         if (propertyTracks.length > 0) clip.propertyTracks = propertyTracks;
         if (morphWeightTracks.length > 0) clip.morphWeightTracks = morphWeightTracks;
     }

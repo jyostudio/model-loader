@@ -73,15 +73,17 @@ export declare class MeshBuilder {
     private hasUvW;
     /** 是否出现过显式 Alpha 颜色。 */
     private hasColorAlpha;
-    /** 顶点位置去重缓存（去重键 → 顶点索引）；未启用时为空。 */
+    /** 是否已经执行过 build；重复 build 时对已有 Uint32Array 做独立复制，避免输出共享同一数组。 */
+    private materialized;
+    /** 顶点位置去重缓存（规范化 Float32 位键 → 顶点索引）；未启用时为空。 */
     private readonly positionCache?;
-    /** 法线去重缓存（去重键 → 法线索引）；未启用时为空。 */
+    /** 法线去重缓存（规范化 Float32 位键 → 法线索引）；未启用时为空。 */
     private readonly normalCache?;
-    /** UV 去重缓存（去重键 → UV 索引）；未启用时为空。 */
+    /** UV 去重缓存（规范化 Float32 位键 → UV 索引）；未启用时为空。 */
     private readonly uvCache?;
-    /** 颜色去重缓存（去重键 → 颜色索引）；未启用时为空。 */
+    /** 颜色去重缓存（规范化 Float32 位键 → 颜色索引）；未启用时为空。 */
     private readonly colorCache?;
-    /** 切线去重缓存（去重键 → 切线索引）；未启用时为空。 */
+    /** 切线去重缓存（规范化 Float32 位键 → 切线索引）；未启用时为空。 */
     private readonly tangentCache?;
     /**
      * 创建网格构建器，可分别对各类属性启用按 Float32 精确值的去重。

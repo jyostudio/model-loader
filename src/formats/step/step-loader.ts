@@ -8233,14 +8233,16 @@ class StepPipeline {
         if (reposition) effectiveWorld = multiplyMat4(reposition, context.world);
         const styleKey = this.styleForEntity(itemId, context.inheritedStyle)?.material.name ?? "";
         const rootDedup = context.rootDedup === true;
-        const geometryKey = `${itemId}|${styleKey}|${Array.from(effectiveWorld, value => (Math.abs(value) < 1e-12 ? 0 : Number(value.toFixed(7)))).join(",")}`;
-        if (rootDedup && this.renderedGeometryKeys.has(geometryKey)) {
+        let geometryKey: string | undefined;
+        if (rootDedup) {
             // 同一几何项可能被多个表示共享（例如形状表示与验证/属性形状表示，或重复的根引用）。
             // 在给定世界变换 + 生效样式下只输出一次。显式的 MAPPED_ITEM / 装配实例
-            // 始终按每个实例输出。
-
-            this.deduplicatedGeometryCount++;
-            return true;
+            // 始终按每个实例输出。非 rootDedup 路径无需计算 16 个 toFixed 格式化的键。
+            geometryKey = `${itemId}|${styleKey}|${Array.from(effectiveWorld, value => (Math.abs(value) < 1e-12 ? 0 : Number(value.toFixed(7)))).join(",")}`;
+            if (this.renderedGeometryKeys.has(geometryKey)) {
+                this.deduplicatedGeometryCount++;
+                return true;
+            }
         }
 
         if (this.doc.hasType(itemId, "TESSELLATED_SOLID")) {
@@ -8282,7 +8284,7 @@ class StepPipeline {
             handled = this.renderBrepItem(itemId, builder, wire, context.inheritedStyle, false);
         }
         if (!handled) return false;
-        if (rootDedup) this.renderedGeometryKeys.add(geometryKey);
+        if (rootDedup) this.renderedGeometryKeys.add(geometryKey!);
         this.finishGeometryMeshes(builder, wire, effectiveWorld, context, baseName, itemId, primaryType);
         void entity;
         return true;

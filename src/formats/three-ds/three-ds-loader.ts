@@ -13,6 +13,7 @@
  */
 import { Matrix, Vector3 } from "@jyostudio/math";
 import type { AnimationChannelData } from "../../core/animation-utils.js";
+import { defineLazyProperty, mapLazyProperty } from "../../core/lazy-property.js";
 import type { ModelLoadOptions, ModelResourceData } from "../../core/load-options.js";
 import type { Camera, Face, Light, Material, Mesh, Model, MorphTarget, SceneNode, TextureMap } from "../../core/model.js";
 import { decodeLatin1, toUint8Array } from "../../utils/binary.js";
@@ -50,6 +51,9 @@ import {
     type KfVec3Key,
     type ParsedKeyframer
 } from "./keyframer.js";
+
+/** 3DS 面中缺省属性的共享空索引数组（只读约定，减少逐面空数组分配）。 */
+const EMPTY_INDEX_ARRAY = new Uint32Array(0);
 
 const CHUNK = Object.freeze({
     MAIN: 0x4d4d,
@@ -1788,13 +1792,20 @@ function parseVertices(state: ParserState, chunk: Chunk, meshState: MeshBuildSta
         fail(context, `顶点 chunk 0x4110 长度与 count 不一致：count=${count} 期望 ${required} 字节，实际 ${length}。`);
     }
     const vertices = new Float32Array(count * 4);
+    let offset = chunk.dataStart + 2;
     for (let i = 0; i < count; i++) {
-        const offset = chunk.dataStart + 2 + i * 12;
         const vc = `${context} vertex[${i}]`;
-        vertices[i * 4] = readFloat32(view, offset, vc, "x");
-        vertices[i * 4 + 1] = readFloat32(view, offset + 4, vc, "y");
-        vertices[i * 4 + 2] = readFloat32(view, offset + 8, vc, "z");
+        const x = view.getFloat32(offset, true);
+        if (!Number.isFinite(x)) fail(vc, `x 不是有限浮点数（偏移 ${offset}）。`);
+        const y = view.getFloat32(offset + 4, true);
+        if (!Number.isFinite(y)) fail(vc, `y 不是有限浮点数（偏移 ${offset + 4}）。`);
+        const z = view.getFloat32(offset + 8, true);
+        if (!Number.isFinite(z)) fail(vc, `z 不是有限浮点数（偏移 ${offset + 8}）。`);
+        vertices[i * 4] = x;
+        vertices[i * 4 + 1] = y;
+        vertices[i * 4 + 2] = z;
         vertices[i * 4 + 3] = 1;
+        offset += 12;
     }
     meshState.vertices = vertices;
     meshState.hasVertices = true;
@@ -1821,11 +1832,16 @@ function parseUvs(state: ParserState, chunk: Chunk, meshState: MeshBuildState, c
         fail(context, `UV chunk 0x4140 长度与 count 不一致：count=${count} 期望 ${required} 字节，实际 ${length}。`);
     }
     const uvs = new Float32Array(count * 2);
+    let offset = chunk.dataStart + 2;
     for (let i = 0; i < count; i++) {
-        const offset = chunk.dataStart + 2 + i * 8;
         const uc = `${context} uv[${i}]`;
-        uvs[i * 2] = readFloat32(view, offset, uc, "u");
-        uvs[i * 2 + 1] = readFloat32(view, offset + 4, uc, "v");
+        const u = view.getFloat32(offset, true);
+        if (!Number.isFinite(u)) fail(uc, `u 不是有限浮点数（偏移 ${offset}）。`);
+        const v = view.getFloat32(offset + 4, true);
+        if (!Number.isFinite(v)) fail(uc, `v 不是有限浮点数（偏移 ${offset + 4}）。`);
+        uvs[i * 2] = u;
+        uvs[i * 2 + 1] = v;
+        offset += 8;
     }
     meshState.rawUVs = uvs;
     meshState.rawUVCount = count;
@@ -1926,16 +1942,14 @@ function parseFaces(state: ParserState, chunk: Chunk, meshState: MeshBuildState,
         const b = view.getUint16(offset + 2, true);
         const c = view.getUint16(offset + 4, true);
         const flags = view.getUint16(offset + 6, true);
-        for (const [label, index] of [["a", a], ["b", b], ["c", c]] as const) {
-            if (index >= vertexCount) {
-                fail(context, `面[${i}] 顶点索引越界：${label}=${index}，顶点数 ${vertexCount}。`);
-            }
-        }
+        if (a >= vertexCount) fail(context, `面[${i}] 顶点索引越界：a=${a}，顶点数 ${vertexCount}。`);
+        if (b >= vertexCount) fail(context, `面[${i}] 顶点索引越界：b=${b}，顶点数 ${vertexCount}。`);
+        if (c >= vertexCount) fail(context, `面[${i}] 顶点索引越界：c=${c}，顶点数 ${vertexCount}。`);
         faces[i] = {
             vertexIndices: Uint32Array.of(a, b, c),
-            textureIndices: new Uint32Array(0),
-            normalIndices: new Uint32Array(0),
-            tangentIndices: new Uint32Array(0),
+            textureIndices: EMPTY_INDEX_ARRAY,
+            normalIndices: EMPTY_INDEX_ARRAY,
+            tangentIndices: EMPTY_INDEX_ARRAY,
             ...({ flags, edgeVisibility: flags & 0x0007 } as any)
         };
     }
@@ -2274,7 +2288,7 @@ function parseMeshChunk(state: ParserState, chunk: Chunk, objectName: string, co
         if (uvCount === vertexCount && vertexCount > 0) {
             textureCoordinates = meshState.rawUVs;
             for (const face of faces) {
-                face.textureIndices = Uint32Array.from(face.vertexIndices);
+                face.textureIndices = (face.vertexIndices as Uint32Array).slice();
             }
         } else if (uvCount !== vertexCount) {
             if (state.uvMismatches.length < MAX_UV_MISMATCH_RECORDS) {
@@ -4421,9 +4435,12 @@ function applyCoordinateTransform(model: Model, metadata: Record<string, any>, c
     }
     // Animation clips
     for (const clip of Object.values(model.animationClips ?? {})) {
-        if (clip.nodeKeyframes) {
-            for (const key of clip.nodeKeyframes) key.transform = conjugateMat4Row(key.transform, ct);
-        }
+        // nodeKeyframes 可能是惰性字段：把坐标转换挂到解析函数上，避免此处提前触发烘焙。
+        mapLazyProperty(clip, "nodeKeyframes", keys => {
+            if (!keys) return keys;
+            for (const key of keys) key.transform = conjugateMat4Row(key.transform, ct);
+            return keys;
+        });
         for (const track of clip.nodeTracks ?? []) {
             if (track.restTranslation) track.restTranslation = transformPos3(track.restTranslation, ct);
             if (track.restRotation) track.restRotation = conjugateQuat4(track.restRotation, ct);
@@ -5036,6 +5053,24 @@ function parse3dsCore(bytes: Uint8Array, options: ModelLoadOptions): Model {
         }
     }
 
+    const keyframerAnimationMetadata: Record<string, any> | null = finalizedKf?.clip
+        ? (() => {
+            const clip = finalizedKf.clip;
+            const animation: Record<string, any> = {
+                clipName: clip.name,
+                duration: clip.duration,
+                durationFrames: finalizedKf.durationFrames,
+                nodeTrackCount: clip.nodeTracks?.length ?? 0,
+                nodeKeyframeCount: undefined as any,
+                propertyTrackCount: clip.propertyTracks?.length ?? 0,
+                morphWeightTrackCount: clip.morphWeightTracks?.length ?? 0
+            };
+            // 读取计数与读取 nodeKeyframes 保持一致语义，但不在解析阶段提前生成关键帧。
+            defineLazyProperty(animation, "nodeKeyframeCount", () => clip.nodeKeyframes?.length ?? 0);
+            return animation;
+        })()
+        : null;
+
     const keyframerMetadata = hasActiveKeyframer && finalizedKf && kfScene
         ? {
             applied: true,
@@ -5070,17 +5105,7 @@ function parse3dsCore(bytes: Uint8Array, options: ModelLoadOptions): Model {
                     }))
                 )
             },
-            animation: finalizedKf.clip
-                ? {
-                    clipName: finalizedKf.clip.name,
-                    duration: finalizedKf.clip.duration,
-                    durationFrames: finalizedKf.durationFrames,
-                    nodeTrackCount: finalizedKf.clip.nodeTracks?.length ?? 0,
-                    nodeKeyframeCount: finalizedKf.clip.nodeKeyframes?.length ?? 0,
-                    propertyTrackCount: finalizedKf.clip.propertyTracks?.length ?? 0,
-                    morphWeightTrackCount: finalizedKf.clip.morphWeightTracks?.length ?? 0
-                }
-                : null,
+            animation: keyframerAnimationMetadata,
             nodes: nodeMetadata ?? []
         }
         : undefined;

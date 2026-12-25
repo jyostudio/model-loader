@@ -77,6 +77,156 @@ const MAX_ACCESSOR_COUNT = MAX_ACCESSOR_COMPONENTS;
 const SPARSE_INDEX_TYPES = new Set([5121, 5123, 5125]);
 const HOST_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
+/**
+ * 将交错存放的 FLOAT 组件按元素顺序拷贝到紧密输出数组。
+ * @param src 从元素起点开始的 Float32Array 视图。
+ * @param out 紧密排列的输出数组。
+ * @param count 元素数量。
+ * @param stride 相邻元素起点相距的组件数。
+ * @param components 每个元素的组件数。
+ */
+function copyStridedFloat(
+    src: Float32Array,
+    out: Float32Array,
+    count: number,
+    stride: number,
+    components: number
+): void {
+    let s = 0;
+    let o = 0;
+    if (components === 3) {
+        for (let i = 0; i < count; i++, s += stride, o += 3) {
+            out[o] = src[s];
+            out[o + 1] = src[s + 1];
+            out[o + 2] = src[s + 2];
+        }
+        return;
+    }
+    if (components === 4) {
+        for (let i = 0; i < count; i++, s += stride, o += 4) {
+            out[o] = src[s];
+            out[o + 1] = src[s + 1];
+            out[o + 2] = src[s + 2];
+            out[o + 3] = src[s + 3];
+        }
+        return;
+    }
+    if (components === 2) {
+        for (let i = 0; i < count; i++, s += stride, o += 2) {
+            out[o] = src[s];
+            out[o + 1] = src[s + 1];
+        }
+        return;
+    }
+    for (let i = 0; i < count; i++, s += stride, o += components) {
+        for (let c = 0; c < components; c++) out[o + c] = src[s + c];
+    }
+}
+
+/**
+ * 将交错/紧打包的归一化 UNSIGNED_BYTE 转为 Float32（除以 255）。
+ * @param src 源 Uint8Array 视图。
+ * @param out 紧密排列的输出数组。
+ * @param count 元素数量。
+ * @param stride 相邻元素起点相距的组件数。
+ * @param components 每个元素的组件数。
+ */
+function copyNormalizedUint8(
+    src: Uint8Array,
+    out: Float32Array,
+    count: number,
+    stride: number,
+    components: number
+): void {
+    let s = 0;
+    let o = 0;
+    if (components === 4) {
+        for (let i = 0; i < count; i++, s += stride, o += 4) {
+            out[o] = src[s] / 255;
+            out[o + 1] = src[s + 1] / 255;
+            out[o + 2] = src[s + 2] / 255;
+            out[o + 3] = src[s + 3] / 255;
+        }
+        return;
+    }
+    if (components === 3) {
+        for (let i = 0; i < count; i++, s += stride, o += 3) {
+            out[o] = src[s] / 255;
+            out[o + 1] = src[s + 1] / 255;
+            out[o + 2] = src[s + 2] / 255;
+        }
+        return;
+    }
+    for (let i = 0; i < count; i++, s += stride, o += components) {
+        for (let c = 0; c < components; c++) out[o + c] = src[s + c] / 255;
+    }
+}
+
+/**
+ * 将交错/紧打包的归一化 SHORT 转为 Float32（下限钳制到 -1）。
+ * @param src 源 Int16Array 视图。
+ * @param out 紧密排列的输出数组。
+ * @param count 元素数量。
+ * @param stride 相邻元素起点相距的组件数。
+ * @param components 每个元素的组件数。
+ */
+function copyNormalizedInt16(
+    src: Int16Array,
+    out: Float32Array,
+    count: number,
+    stride: number,
+    components: number
+): void {
+    let s = 0;
+    let o = 0;
+    if (components === 3) {
+        for (let i = 0; i < count; i++, s += stride, o += 3) {
+            const r0 = src[s];
+            const r1 = src[s + 1];
+            const r2 = src[s + 2];
+            out[o] = r0 === -32768 ? -1 : r0 / 32767;
+            out[o + 1] = r1 === -32768 ? -1 : r1 / 32767;
+            out[o + 2] = r2 === -32768 ? -1 : r2 / 32767;
+        }
+        return;
+    }
+    for (let i = 0; i < count; i++, s += stride, o += components) {
+        for (let c = 0; c < components; c++) {
+            const raw = src[s + c];
+            out[o + c] = raw === -32768 ? -1 : raw / 32767;
+        }
+    }
+}
+
+/**
+ * 将交错/紧打包的归一化 UNSIGNED_SHORT 转为 Float32（除以 65535）。
+ * @param src 源 Uint16Array 视图。
+ * @param out 紧密排列的输出数组。
+ * @param count 元素数量。
+ * @param stride 相邻元素起点相距的组件数。
+ * @param components 每个元素的组件数。
+ */
+function copyNormalizedUint16(
+    src: Uint16Array,
+    out: Float32Array,
+    count: number,
+    stride: number,
+    components: number
+): void {
+    let s = 0;
+    let o = 0;
+    if (components === 2) {
+        for (let i = 0; i < count; i++, s += stride, o += 2) {
+            out[o] = src[s] / 65535;
+            out[o + 1] = src[s + 1] / 65535;
+        }
+        return;
+    }
+    for (let i = 0; i < count; i++, s += stride, o += components) {
+        for (let c = 0; c < components; c++) out[o + c] = src[s + c] / 65535;
+    }
+}
+
 /** 已校验并可直接读取的 bufferView 元数据。 */
 export interface BufferViewInfo {
     /** bufferView 在文档中的索引。 */
@@ -222,10 +372,12 @@ export class GLTFAccessorReader {
         /** meshopt 扩展非必需且视图存在有效回退字节时为真。 */
         hasFallbackBytes: boolean;
     }>();
-    /** 按 accessor 索引缓存的已校验布局。 */
-    private readonly layoutCache = new Map<number, AccessorLayout>();
-    /** 按 accessor 索引缓存的解码结果。 */
-    private readonly valueCache = new Map<number, AccessorArray>();
+    /** 按 accessor 索引缓存的已校验布局（数组直索引，避免热路径 Map 查找）。 */
+    private readonly layoutCache: Array<AccessorLayout | undefined> = [];
+    /** 按 accessor 索引缓存的解码结果（数组直索引）。 */
+    private readonly valueCache: Array<AccessorArray | undefined> = [];
+    /** 由本 reader 分配且当前缓存的数组 → accessor 索引；零拷贝视图不登记。 */
+    private readonly ownedDecoded = new WeakMap<object, number>();
     /** 由外部压缩解码器临时注入的 accessor 数据。 */
     private readonly externalValues = new Map<number, AccessorArray>();
 
@@ -277,6 +429,30 @@ export class GLTFAccessorReader {
         }
     }
 
+    /**
+     * 判断指定 accessor 当前是否由外部解码器（KHR_draco_mesh_compression）临时覆盖。
+     * 调用方可据此决定能否信任归一化整数解码结果的有限性/非负性保证。
+     * @param index accessor 在文档中的索引。
+     */
+    public hasExternalAccessorValue(index: number): boolean {
+        return this.externalValues.has(index);
+    }
+
+    /**
+     * 将本 reader 新分配并缓存的数组所有权移交给调用方（单实例网格输出直接接管）。
+     * 零拷贝视图与外部解码结果不会被移交；移交后同 accessor 的下次读取会重新解码，
+     * 因而不会让多个输出对象共享同一个可变数组。
+     * @param value 先前由 readAccessor 返回的数组。
+     * @returns 是否成功移交所有权。
+     */
+    public takeOwnedAccessorValue(value: AccessorArray): boolean {
+        const index = this.ownedDecoded.get(value);
+        if (index === undefined) return false;
+        this.ownedDecoded.delete(value);
+        if (this.valueCache[index] === value) this.valueCache[index] = undefined;
+        return true;
+    }
+
     /** 已实际解码的 EXT_meshopt_compression bufferView 索引（用于模型元数据）。 */
     public getMeshoptDecodedBufferViewIndices(): number[] {
         const indices: number[] = [];
@@ -307,7 +483,7 @@ export class GLTFAccessorReader {
         if (!isSafeInt(index) || index < 0) {
             error(`accessor 索引非法: ${String(index)}`);
         }
-        const cached = this.layoutCache.get(index);
+        const cached = this.layoutCache[index];
         if (cached) return cached;
         const accessors = this.doc.accessors;
         if (!Array.isArray(accessors) || index >= accessors.length) {
@@ -422,7 +598,7 @@ export class GLTFAccessorReader {
             totalComponents,
             sparse
         };
-        this.layoutCache.set(index, layout);
+        this.layoutCache[index] = layout;
         return layout;
     }
 
@@ -660,25 +836,29 @@ export class GLTFAccessorReader {
     public readAccessor(index: number): AccessorArray {
         const external = this.externalValues.get(index);
         if (external) return external;
-        const cached = this.valueCache.get(index);
+        const cached = this.valueCache[index];
         if (cached) return cached;
         const layout = this.getLayout(index);
         const view = layout.bufferView !== undefined ? this.getBufferView(layout.bufferView) : undefined;
         const normalized = layout.normalized;
         const componentType = layout.componentType;
 
-        // 快速路径：未归一化 FLOAT、紧打包且 4 字节对齐 → 直接 Float32Array 视图（零拷贝）。
-        if (HOST_LITTLE_ENDIAN && componentType === 5126 && !normalized && !layout.sparse && view && layout.absoluteOffset !== undefined) {
+        // 快速路径：未归一化的 4 字节组件（FLOAT/UNSIGNED_INT/INT）、紧打包且 4 字节对齐
+        // → 直接建立与输出类型一致的 TypedArray 视图（零拷贝）。
+        const directView = componentType === 5126 || componentType === 5125 || componentType === 5124;
+        if (HOST_LITTLE_ENDIAN && directView && !normalized && !layout.sparse && view && layout.absoluteOffset !== undefined) {
             const byteStride = view.byteStride;
             if ((byteStride === undefined || byteStride === layout.elementByteSize) &&
                 layout.elementByteSize === layout.components * 4 &&
                 (view.bytes.byteOffset + layout.absoluteOffset) % 4 === 0) {
-                const direct = new Float32Array(
-                    view.bytes.buffer,
-                    view.bytes.byteOffset + layout.absoluteOffset,
-                    layout.totalComponents
-                );
-                this.valueCache.set(index, direct);
+                const buffer = view.bytes.buffer;
+                const byteOffset = view.bytes.byteOffset + layout.absoluteOffset;
+                const direct: AccessorArray = componentType === 5126
+                    ? new Float32Array(buffer, byteOffset, layout.totalComponents)
+                    : componentType === 5125
+                        ? new Uint32Array(buffer, byteOffset, layout.totalComponents)
+                        : new Int32Array(buffer, byteOffset, layout.totalComponents);
+                this.valueCache[index] = direct;
                 return direct;
             }
         }
@@ -690,7 +870,10 @@ export class GLTFAccessorReader {
                 : new Int32Array(layout.totalComponents);
 
         const ctx = `accessor[${index}]`;
-        if (view && layout.absoluteOffset !== undefined) {
+        const baseDecoded = view && layout.absoluteOffset !== undefined
+            ? this.decodeBaseWithTypedArrays(layout, view, output)
+            : false;
+        if (!baseDecoded && view && layout.absoluteOffset !== undefined) {
             const dataView = new DataView(view.bytes.buffer, view.bytes.byteOffset, view.bytes.byteLength);
             const readRaw = this.makeComponentReader(dataView, componentType, ctx);
             const convert = normalized ? this.makeNormalizer(componentType) : null;
@@ -768,8 +951,177 @@ export class GLTFAccessorReader {
             }
         }
 
-        this.valueCache.set(index, output);
+        this.ownedDecoded.set(output, index);
+        this.valueCache[index] = output;
         return output;
+    }
+
+    /**
+     * 使用与组件类型匹配的 TypedArray 视图解码非矩阵 base 数据，避免逐组件 DataView 回调。
+     * 覆盖紧打包与按 byteStride 交错的常见布局；列填充矩阵、非对齐视图和小端以外的宿主
+     * 回退到通用 DataView 路径。归一化转换的数值与 `<componentType>` 规范逐项一致。
+     * @param layout 已校验的 accessor 布局。
+     * @param view 提供基础数据的 bufferView。
+     * @param output 已按输出类型分配的数组。
+     * @returns 是否已完成 base 数据解码（sparse 覆盖仍由调用方处理）。
+     */
+    private decodeBaseWithTypedArrays(
+        layout: AccessorLayout,
+        view: BufferViewInfo,
+        output: AccessorArray
+    ): boolean {
+        const absoluteOffset = layout.absoluteOffset;
+        const componentSize = layout.componentSize;
+        const componentType = layout.componentType;
+        if (!HOST_LITTLE_ENDIAN ||
+            absoluteOffset === undefined ||
+            layout.columns !== 0 ||
+            layout.stride % componentSize !== 0) {
+            return false;
+        }
+        const baseByteOffset = view.bytes.byteOffset + absoluteOffset;
+        if (baseByteOffset % componentSize !== 0) return false;
+        const stride = layout.stride / componentSize;
+        const components = layout.components;
+        const count = layout.count;
+        const span = (count - 1) * stride + components;
+        // base 数据必须完整落在 bufferView 内（getLayout 已校验，这里同时保证 TypedArray 视图不越界）。
+        if (absoluteOffset + span * componentSize > view.byteOffset + view.byteLength) return false;
+        const buffer = view.bytes.buffer;
+        const tight = stride === components;
+        const normalized = layout.normalized;
+
+        switch (componentType) {
+            case 5126: {
+                const src = new Float32Array(buffer, baseByteOffset, span);
+                const out = output as Float32Array;
+                if (tight) {
+                    out.set(src);
+                } else {
+                    copyStridedFloat(src, out, count, stride, components);
+                }
+                return true;
+            }
+            case 5120: {
+                const src = new Int8Array(buffer, baseByteOffset, span);
+                if (normalized) {
+                    const out = output as Float32Array;
+                    let s = 0;
+                    let o = 0;
+                    for (let i = 0; i < count; i++, s += stride, o += components) {
+                        for (let c = 0; c < components; c++) {
+                            const raw = src[s + c];
+                            out[o + c] = raw === -128 ? -1 : raw / 127;
+                        }
+                    }
+                } else if (tight) {
+                    (output as Int32Array).set(src);
+                } else {
+                    const out = output as Int32Array;
+                    let s = 0;
+                    let o = 0;
+                    for (let i = 0; i < count; i++, s += stride, o += components) {
+                        for (let c = 0; c < components; c++) out[o + c] = src[s + c];
+                    }
+                }
+                return true;
+            }
+            case 5121: {
+                const src = new Uint8Array(buffer, baseByteOffset, span);
+                if (normalized) {
+                    copyNormalizedUint8(src, output as Float32Array, count, stride, components);
+                } else if (tight) {
+                    (output as Uint32Array).set(src);
+                } else {
+                    const out = output as Uint32Array;
+                    let s = 0;
+                    let o = 0;
+                    for (let i = 0; i < count; i++, s += stride, o += components) {
+                        for (let c = 0; c < components; c++) out[o + c] = src[s + c];
+                    }
+                }
+                return true;
+            }
+            case 5122: {
+                const src = new Int16Array(buffer, baseByteOffset, span);
+                if (normalized) {
+                    copyNormalizedInt16(src, output as Float32Array, count, stride, components);
+                } else if (tight) {
+                    (output as Int32Array).set(src);
+                } else {
+                    const out = output as Int32Array;
+                    let s = 0;
+                    let o = 0;
+                    for (let i = 0; i < count; i++, s += stride, o += components) {
+                        for (let c = 0; c < components; c++) out[o + c] = src[s + c];
+                    }
+                }
+                return true;
+            }
+            case 5123: {
+                const src = new Uint16Array(buffer, baseByteOffset, span);
+                if (normalized) {
+                    copyNormalizedUint16(src, output as Float32Array, count, stride, components);
+                } else if (tight) {
+                    (output as Uint32Array).set(src);
+                } else {
+                    const out = output as Uint32Array;
+                    let s = 0;
+                    let o = 0;
+                    for (let i = 0; i < count; i++, s += stride, o += components) {
+                        for (let c = 0; c < components; c++) out[o + c] = src[s + c];
+                    }
+                }
+                return true;
+            }
+            case 5124: {
+                const src = new Int32Array(buffer, baseByteOffset, span);
+                if (normalized) {
+                    const out = output as Float32Array;
+                    let s = 0;
+                    let o = 0;
+                    for (let i = 0; i < count; i++, s += stride, o += components) {
+                        for (let c = 0; c < components; c++) {
+                            const raw = src[s + c];
+                            out[o + c] = raw === -2147483648 ? -1 : raw / 2147483647;
+                        }
+                    }
+                } else if (tight) {
+                    (output as Int32Array).set(src);
+                } else {
+                    const out = output as Int32Array;
+                    let s = 0;
+                    let o = 0;
+                    for (let i = 0; i < count; i++, s += stride, o += components) {
+                        for (let c = 0; c < components; c++) out[o + c] = src[s + c];
+                    }
+                }
+                return true;
+            }
+            case 5125: {
+                const src = new Uint32Array(buffer, baseByteOffset, span);
+                if (normalized) {
+                    const out = output as Float32Array;
+                    let s = 0;
+                    let o = 0;
+                    for (let i = 0; i < count; i++, s += stride, o += components) {
+                        for (let c = 0; c < components; c++) out[o + c] = src[s + c] / 4294967295;
+                    }
+                } else if (tight) {
+                    (output as Uint32Array).set(src);
+                } else {
+                    const out = output as Uint32Array;
+                    let s = 0;
+                    let o = 0;
+                    for (let i = 0; i < count; i++, s += stride, o += components) {
+                        for (let c = 0; c < components; c++) out[o + c] = src[s + c];
+                    }
+                }
+                return true;
+            }
+            default:
+                return false;
+        }
     }
 
     /**

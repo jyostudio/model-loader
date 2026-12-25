@@ -1,5 +1,9 @@
 import { Vector3, Vector4 } from "@jyostudio/math";
 import type { Model } from "./model";
+import { isLazyPropertyPending } from "./lazy-property";
+
+/** 空索引数组共享实例（只读约定与 MeshBuilder / glTF 输出一致，避免逐面重复分配）。 */
+const EMPTY_UINT32 = new Uint32Array(0);
 
 /**
  * 将加载器内部的 Vector 对象/普通数组表示转换为紧凑的 TypedArray 输出。
@@ -120,11 +124,12 @@ export function toRawArrays(model: Model): Model {
             }
         }
         for (const face of mesh.faces ?? []) {
-            face.vertexIndices = Array.from(face.vertexIndices);
-            face.textureIndices = Array.from(face.textureIndices);
-            face.normalIndices = Array.from(face.normalIndices);
-            if (face.colorIndices) face.colorIndices = Array.from(face.colorIndices);
-            face.tangentIndices = Array.from(face.tangentIndices);
+            // 已经是普通数组的字段无需再复制（OBJ 等旧式原始模型直接复用）；仅 TypedArray 等需还原为数组。
+            if (!Array.isArray(face.vertexIndices)) face.vertexIndices = Array.from(face.vertexIndices);
+            if (!Array.isArray(face.textureIndices)) face.textureIndices = Array.from(face.textureIndices);
+            if (!Array.isArray(face.normalIndices)) face.normalIndices = Array.from(face.normalIndices);
+            if (face.colorIndices && !Array.isArray(face.colorIndices)) face.colorIndices = Array.from(face.colorIndices);
+            if (!Array.isArray(face.tangentIndices)) face.tangentIndices = Array.from(face.tangentIndices);
         }
         if (mesh.skin?.jointOffsets) {
             unflattenSkin(mesh.skin);
@@ -221,7 +226,10 @@ function convertLayerSetsToRaw(mesh: any): void {
 function convertAnimationClips(clips: any): void {
     if (!clips) return;
     for (const clip of Object.values<any>(clips)) {
-        if (!clip || !Array.isArray(clip.keyframes)) continue;
+        if (!clip) continue;
+        // 惰性 keyframes 首次生成时已经输出 Float32Array，这里跳过读取以避免提前触发烘焙。
+        if (isLazyPropertyPending(clip, "keyframes")) continue;
+        if (!Array.isArray(clip.keyframes)) continue;
         for (const keyframe of clip.keyframes) {
             const transform = keyframe.transform;
             if (transform instanceof Float32Array) continue;
@@ -261,7 +269,9 @@ function toF32(values: any[], stride: number): Float32Array {
  * @returns 已有的 `Uint32Array` 本身，或由普通数组新建的 `Uint32Array`。
  */
 function toU32(values: number[] | Uint32Array): Uint32Array {
-    return values instanceof Uint32Array ? values : Uint32Array.from(values);
+    if (values instanceof Uint32Array) return values;
+    if (values.length === 0) return EMPTY_UINT32;
+    return Uint32Array.from(values);
 }
 
 /**

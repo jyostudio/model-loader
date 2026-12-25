@@ -126,6 +126,43 @@ export class ThreeMFZipReader {
             throw new RangeError(`ZIP 条目 ${entry.fullName} 解压后大小 ${entry.length} 超过限制 ${this.maxEntryBytes}。`);
         }
         const stream = entry.open(password);
+        if (!entry.isEncrypted && entry.length >= 0) {
+            // 非加密条目的声明长度可信：直接读入最终缓冲区，正常路径无 64 KiB 分块与二次拼接。
+            const expected = entry.length;
+            const out = new Uint8Array(expected);
+            let total = 0;
+            try {
+                while (total < expected) {
+                    const count = stream.read(out, total, expected - total);
+                    if (count <= 0) break;
+                    total += count;
+                }
+                if (total === expected) {
+                    // 探测声明长度之后是否还有字节；正常条目为 0。
+                    const probe = new Uint8Array(1);
+                    let extra = stream.read(probe, 0, 1);
+                    if (extra > 0) {
+                        total += extra;
+                        if (total > this.maxEntryBytes) {
+                            throw new RangeError(`ZIP 条目 ${entry.fullName} 解压后数据超过限制 ${this.maxEntryBytes}。`);
+                        }
+                        const buffer = new Uint8Array(64 * 1024);
+                        while (true) {
+                            const count = stream.read(buffer, 0, buffer.length);
+                            if (count <= 0) break;
+                            total += count;
+                            if (total > this.maxEntryBytes) {
+                                throw new RangeError(`ZIP 条目 ${entry.fullName} 解压后数据超过限制 ${this.maxEntryBytes}。`);
+                            }
+                        }
+                        throw new Error(`ZIP 条目 ${entry.fullName} 实际解压长度 ${total} 超过声明值 ${expected}。`);
+                    }
+                }
+            } finally {
+                try { stream.close(); } catch { /* 忽略流关闭错误 */ }
+            }
+            return total === expected ? out : out.slice(0, total);
+        }
         const chunks: Uint8Array[] = [];
         let total = 0;
         try {
@@ -164,16 +201,16 @@ export class ThreeMFZipReader {
      * 读取整个条目为 Uint8Array（必要时尝试密码候选解密并解压）。
      * @param name 要读取的条目路径（允许大小写差异）。
      */
-    public read(name: string): Uint8Array {
+    private readEntry(name: string): Uint8Array {
         const entry = this.lookup(name);
         if (!entry) throw new Error(`ZIP 中不存在条目: ${name}`);
         const cacheKey = normalizeZipPath(entry.fullName);
         const cached = this.cache.get(cacheKey);
-        if (cached) return cached.slice();
+        if (cached) return cached;
         if (!entry.isEncrypted) {
             const bytes = this.readStream(entry);
             this.cache.set(cacheKey, bytes);
-            return bytes.slice();
+            return bytes;
         }
         const attempts: Array<ZipPassword | undefined> = this.passwords.length > 0 ? this.passwords : [undefined];
         let lastError: unknown;
@@ -181,7 +218,7 @@ export class ThreeMFZipReader {
             try {
                 const bytes = this.readStream(entry, password);
                 this.cache.set(cacheKey, bytes);
-                return bytes.slice();
+                return bytes;
             } catch (error) {
                 lastError = error;
             }
@@ -196,6 +233,24 @@ export class ThreeMFZipReader {
         throw new Error(
             `ZIP 条目 "${cacheKey}" 解密失败（${entry.encryption}）：密码错误或数据被篡改（${detail}）。`
         );
+    }
+
+    /**
+     * 读取整个条目（返回独立副本，调用方可安全修改）。
+     * @param name 要读取的条目路径（允许大小写差异）。
+     * @returns 条目解压后的独立字节副本。
+     */
+    public read(name: string): Uint8Array {
+        return this.readEntry(name).slice();
+    }
+
+    /**
+     * 仅供加载器内部读取条目：直接返回缓存/解压结果，不额外复制（调用方必须只读）。
+     * @param name 要读取的条目路径（允许大小写差异）。
+     * @returns 只读约定的条目字节视图/数组。
+     */
+    public readView(name: string): Uint8Array {
+        return this.readEntry(name);
     }
 
     /**

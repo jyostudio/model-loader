@@ -2234,56 +2234,135 @@ export function repairTriangleMeshTopology(input: TriangleMeshData, options: Mes
         }
         tris.push({ a, b, c, source: ti });
     }
-    const edgeKey = 
+    interface EdgeTable {
+        /** 每条无向边较小的顶点下标。 */
+        a: number[];
+        /** 每条无向边较大的顶点下标。 */
+        b: number[];
+        /** 边 incidence 的前缀偏移（长度 E+1，总数为 3*T）。 */
+        offsets: Int32Array;
+        /** CSR incidence 中的三角形下标。 */
+        triangle: Int32Array;
+        /** 每条 incidence 相对规范边方向的有向符号（+1 或 -1）。 */
+        direction: Int8Array;
+    }
+    const MAX_NUMERIC_EDGE_BASE = 67_108_864;
+    const edgeKeyOf =
         /**
-         * 生成无向边的规范化键（顶点下标升序拼接）。
+         * 生成无向边的无碰撞键；顶点数超过安全范围时回退字符串键。
          * @param x 边的一个顶点下标
          * @param y 边的另一个顶点下标
+         * @param base 顶点数量上限
          */
-        (x: number, y: number): string => (x < y ? `${x}:${y}` : `${y}:${x}`);
-    const buildEdges = 
+        (x: number, y: number, base: number): number | string => {
+        const lo = x < y ? x : y;
+        const hi = x < y ? y : x;
+        return base <= MAX_NUMERIC_EDGE_BASE ? lo * base + hi : `${lo}:${hi}`;
+    };
+    const buildEdgeTable =
         /**
-         * 为三角形集合构建无向边到相邻三角形及其绕行方向的索引。
+         * 按原三角形/角扫描顺序建立稠密边表与 incidence CSR。
          * @param list 待建立边索引的三角形集合
+         * @param vertexCount 当前顶点下标上限
          */
-        (list: Tri[]): Map<string, { 
-        /** 相邻三角形在三角形列表中的下标。 */
-        t: number; 
-        /** 边在该相邻三角形中的绕行方向（+1 或 -1）。 */
-        dir: number }[]> => {
-        const map = new Map<string, { 
-            /** 该边相邻三角形的下标。 */
-            t: number; 
-            /** 边在该相邻三角形中的绕行方向（+1 或 -1）。 */
-            dir: number }[]>();
-        for (let i = 0; i < list.length; i++) {
-            const { a, b, c } = list[i];
-            for (const [u, v] of [[a, b], [b, c], [c, a]]) {
-                const key = edgeKey(u, v);
-                const dir = u < v ? 1 : -1;
-                const entry = map.get(key);
-                if (entry) entry.push({ t: i, dir });
-                else map.set(key, [{ t: i, dir }]);
+        (list: Tri[], vertexCount: number): EdgeTable => {
+        const cornerCount = list.length * 3;
+        const keyToId = new Map<number | string, number>();
+        const cornerEdge = new Int32Array(cornerCount);
+        const aList: number[] = [];
+        const bList: number[] = [];
+        const edgeU = [0, 0, 0];
+        const edgeV = [0, 0, 0];
+        for (let ti = 0; ti < list.length; ti++) {
+            const tri = list[ti];
+            const edgeBase = ti * 3;
+            edgeU[0] = tri.a; edgeV[0] = tri.b;
+            edgeU[1] = tri.b; edgeV[1] = tri.c;
+            edgeU[2] = tri.c; edgeV[2] = tri.a;
+            for (let e = 0; e < 3; e++) {
+                const u = edgeU[e], v = edgeV[e];
+                const key = edgeKeyOf(u, v, vertexCount);
+                let id = keyToId.get(key);
+                if (id === undefined) {
+                    id = aList.length;
+                    keyToId.set(key, id);
+                    aList.push(u < v ? u : v);
+                    bList.push(u < v ? v : u);
+                }
+                cornerEdge[edgeBase + e] = id;
             }
         }
-        return map;
+        const edgeCount = aList.length;
+        const offsets = new Int32Array(edgeCount + 1);
+        for (let i = 0; i < cornerCount; i++) offsets[cornerEdge[i] + 1]++;
+        for (let e = 0; e < edgeCount; e++) offsets[e + 1] += offsets[e];
+        const cursor = offsets.slice(0, edgeCount);
+        const triangle = new Int32Array(cornerCount);
+        const direction = new Int8Array(cornerCount);
+        for (let ti = 0; ti < list.length; ti++) {
+            const tri = list[ti];
+            const edgeBase = ti * 3;
+            edgeU[0] = tri.a; edgeV[0] = tri.b;
+            edgeU[1] = tri.b; edgeV[1] = tri.c;
+            edgeU[2] = tri.c; edgeV[2] = tri.a;
+            for (let e = 0; e < 3; e++) {
+                const u = edgeU[e], v = edgeV[e];
+                const id = cornerEdge[edgeBase + e];
+                const pos = cursor[id]++;
+                triangle[pos] = ti;
+                direction[pos] = u < v ? 1 : -1;
+            }
+        }
+        return { a: aList, b: bList, offsets, triangle, direction };
     };
-    let edges = buildEdges(tris);
-    const nonManifoldEdgesBeforeSplit = [...edges.values()].filter(list => list.length > 2).length;
+    const buildManifoldAdjacency =
+        /**
+         * 按旧边表的首次出现顺序，为两面流形边生成三角形邻居 CSR。
+         * @param table 当前顶点编号下的边表
+         */
+        (table: EdgeTable): {
+            /** 每个三角形的邻接区间偏移（长度 T+1）。 */
+            offsets: Int32Array;
+            /** 邻接三角形下标。 */
+            other: Int32Array;
+            /** 邻接奇偶约束（与原 `{other, parity}` 顺序一致）。 */
+            parity: Uint8Array } => {
+        const triCount = table.triangle.length / 3;
+        const offsets = new Int32Array(triCount + 1);
+        const edgeCount = table.a.length;
+        for (let e = 0; e < edgeCount; e++) {
+            const start = table.offsets[e], end = table.offsets[e + 1];
+            if (end - start !== 2) continue;
+            offsets[table.triangle[start] + 1]++;
+            offsets[table.triangle[start + 1] + 1]++;
+        }
+        for (let i = 0; i < triCount; i++) offsets[i + 1] += offsets[i];
+        const cursor = offsets.slice(0, triCount);
+        const other = new Int32Array(offsets[triCount]);
+        const parity = new Uint8Array(offsets[triCount]);
+        for (let e = 0; e < edgeCount; e++) {
+            const start = table.offsets[e], end = table.offsets[e + 1];
+            if (end - start !== 2) continue;
+            const t0 = table.triangle[start], t1 = table.triangle[start + 1];
+            const p = table.direction[start] === table.direction[start + 1] ? 1 : 0;
+            let pos = cursor[t0]++;
+            other[pos] = t1;
+            parity[pos] = p;
+            pos = cursor[t1]++;
+            other[pos] = t0;
+            parity[pos] = p;
+        }
+        return { offsets, other, parity };
+    };
+    let edges = buildEdgeTable(tris, welded.length);
+    let nonManifoldEdgesBeforeSplit = 0;
+    for (let e = 0; e < edges.a.length; e++) {
+        if (edges.offsets[e + 1] - edges.offsets[e] > 2) nonManifoldEdgesBeforeSplit++;
+    }
     let orientationFlips = 0;
     if (orient && tris.length > 0) {
         // 3) 朝向约束：仅使用两面流形边
-        const adj: { 
-            /** 通过该流形边相邻的另一三角形下标。 */
-            other: number; 
-            /** 相邻三角形绕序是否需翻转的奇偶约束（同向为 1）。 */
-            parity: number }[][] = tris.map(() => []);
-        for (const list of edges.values()) {
-            if (list.length !== 2) continue;
-            const parity = list[0].dir === list[1].dir ? 1 : 0;
-            adj[list[0].t].push({ other: list[1].t, parity });
-            adj[list[1].t].push({ other: list[0].t, parity });
-        }
+        const adj = buildManifoldAdjacency(edges);
         const flip = new Int8Array(tris.length).fill(-1);
         const comp = new Int32Array(tris.length).fill(-1);
         const components: number[][] = [];
@@ -2296,12 +2375,13 @@ export function repairTriangleMeshTopology(input: TriangleMeshData, options: Mes
             for (let qi = 0; qi < queue.length; qi++) {
                 const cur = queue[qi];
                 members.push(cur);
-                for (const e of adj[cur]) {
-                    const want = flip[cur] ^ e.parity;
-                    if (flip[e.other] === -1) {
-                        flip[e.other] = want as 0 | 1;
-                        comp[e.other] = cid;
-                        queue.push(e.other);
+                for (let ai = adj.offsets[cur]; ai < adj.offsets[cur + 1]; ai++) {
+                    const other = adj.other[ai];
+                    const want = flip[cur] ^ adj.parity[ai];
+                    if (flip[other] === -1) {
+                        flip[other] = want as 0 | 1;
+                        comp[other] = cid;
+                        queue.push(other);
                     }
                 }
             }
@@ -2342,14 +2422,9 @@ export function repairTriangleMeshTopology(input: TriangleMeshData, options: Mes
     }
     // 4) 非流形共享顶点拆分：按流形边连通分量
     let splitComponents = 0;
+    let verticesChanged = false;
     {
-        edges = buildEdges(tris);
-        const adj: number[][] = tris.map(() => []);
-        for (const list of edges.values()) {
-            if (list.length !== 2) continue;
-            adj[list[0].t].push(list[1].t);
-            adj[list[1].t].push(list[0].t);
-        }
+        const adj = buildManifoldAdjacency(edges);
         const comp = new Int32Array(tris.length).fill(-1);
         let componentCount = 0;
         for (let s = 0; s < tris.length; s++) {
@@ -2358,7 +2433,9 @@ export function repairTriangleMeshTopology(input: TriangleMeshData, options: Mes
             comp[s] = cid;
             const queue = [s];
             for (let qi = 0; qi < queue.length; qi++) {
-                for (const n of adj[queue[qi]]) {
+                const cur = queue[qi];
+                for (let ai = adj.offsets[cur]; ai < adj.offsets[cur + 1]; ai++) {
+                    const n = adj.other[ai];
                     if (comp[n] === -1) { comp[n] = cid; queue.push(n); }
                 }
             }
@@ -2393,18 +2470,20 @@ export function repairTriangleMeshTopology(input: TriangleMeshData, options: Mes
                         let ni = remapKey.get(key);
                         if (ni === undefined) { ni = welded.length; welded.push(welded[v]); remapKey.set(key, ni); }
                         if (v === tris[ti].a) tris[ti].a = ni; else if (v === tris[ti].b) tris[ti].b = ni; else tris[ti].c = ni;
+                        verticesChanged = true;
                     }
                 }
             }
             void nextVertices; void newIndex;
             splitComponents = componentCount;
         }
-        edges = buildEdges(tris);
+        if (verticesChanged) edges = buildEdgeTable(tris, welded.length);
     }
     let manifoldEdges = 0, boundaryEdges = 0, nonManifoldEdges = 0;
-    for (const list of edges.values()) {
-        if (list.length === 2) manifoldEdges++;
-        else if (list.length === 1) boundaryEdges++;
+    for (let e = 0; e < edges.a.length; e++) {
+        const degree = edges.offsets[e + 1] - edges.offsets[e];
+        if (degree === 2) manifoldEdges++;
+        else if (degree === 1) boundaryEdges++;
         else nonManifoldEdges++;
     }
     // 5) 紧凑输出
@@ -2426,19 +2505,7 @@ export function repairTriangleMeshTopology(input: TriangleMeshData, options: Mes
         sources.push(t.source);
     }
     // 连通分量数（最终）
-    const finalEdges = new Map<string, number[]>();
-    for (let ti = 0; ti < outTris.length; ti++) {
-        const [a, b, c] = outTris[ti];
-        for (const [u, v] of [[a, b], [b, c], [c, a]]) {
-            const key = edgeKey(u, v);
-            const list = finalEdges.get(key);
-            if (list) list.push(ti); else finalEdges.set(key, [ti]);
-        }
-    }
-    const fAdj: number[][] = outTris.map(() => []);
-    for (const list of finalEdges.values()) {
-        if (list.length === 2) { fAdj[list[0]].push(list[1]); fAdj[list[1]].push(list[0]); }
-    }
+    const finalAdj = buildManifoldAdjacency(edges);
     const seen = new Uint8Array(outTris.length);
     let components = 0;
     for (let s = 0; s < outTris.length; s++) {
@@ -2447,7 +2514,11 @@ export function repairTriangleMeshTopology(input: TriangleMeshData, options: Mes
         seen[s] = 1;
         const queue = [s];
         for (let qi = 0; qi < queue.length; qi++) {
-            for (const n of fAdj[queue[qi]]) if (!seen[n]) { seen[n] = 1; queue.push(n); }
+            const cur = queue[qi];
+            for (let ai = finalAdj.offsets[cur]; ai < finalAdj.offsets[cur + 1]; ai++) {
+                const n = finalAdj.other[ai];
+                if (!seen[n]) { seen[n] = 1; queue.push(n); }
+            }
         }
     }
     const stats: MeshRepairStats = {

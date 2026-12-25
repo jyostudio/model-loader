@@ -154,30 +154,55 @@ export class ZipReader {
             throw new RangeError(`ZIP 条目 ${entry.fullName} 解压后大小 ${entry.length} 超过限制 ${this.maxEntryBytes}。`);
         }
         const stream = entry.open();
-        const chunks: Uint8Array[] = [];
+        const expectedLength = entry.length;
+        const out = new Uint8Array(expectedLength);
         let total = 0;
+        let chunks: Uint8Array[] | undefined;
         try {
-            const chunkSize = 64 * 1024;
-            const buffer = new Uint8Array(chunkSize);
-            while (true) {
-                const count = stream.read(buffer, 0, chunkSize);
+            while (total < expectedLength) {
+                const count = stream.read(out, total, expectedLength - total);
                 if (count <= 0) break;
-                const chunk = buffer.slice(0, count);
-                chunks.push(chunk);
                 total += count;
+            }
+            // 绝大多数条目在中央目录中声明了精确解压长度：直接读入最终缓冲区，
+            // 不产生 64 KiB 分块临时数组与二次拼接。仅在实际数据长于声明时回退到分块收集，
+            // 保持原实现对长度异常条目的读取与上限检查行为。
+            const probe = new Uint8Array(1);
+            const firstExtra = stream.read(probe, 0, 1);
+            if (firstExtra > 0) {
+                total += firstExtra;
                 if (total > this.maxEntryBytes) {
                     throw new RangeError(`ZIP 条目 ${entry.fullName} 解压后数据超过限制 ${this.maxEntryBytes}。`);
+                }
+                chunks = [probe.slice(0, firstExtra)];
+                const chunkSize = 64 * 1024;
+                const buffer = new Uint8Array(chunkSize);
+                while (true) {
+                    const count = stream.read(buffer, 0, chunkSize);
+                    if (count <= 0) break;
+                    chunks.push(buffer.slice(0, count));
+                    total += count;
+                    if (total > this.maxEntryBytes) {
+                        throw new RangeError(`ZIP 条目 ${entry.fullName} 解压后数据超过限制 ${this.maxEntryBytes}。`);
+                    }
                 }
             }
         } finally {
             try { stream.close(); } catch { /* 忽略流关闭错误 */ }
         }
-        if (chunks.length === 1) return chunks[0];
+        if (!chunks && total === expectedLength) return out;
         const result = new Uint8Array(total);
         let offset = 0;
-        for (const chunk of chunks) {
-            result.set(chunk, offset);
-            offset += chunk.length;
+        if (total > 0 && expectedLength > 0) {
+            const initialLength = Math.min(total, expectedLength);
+            result.set(out.subarray(0, initialLength), 0);
+            offset = initialLength;
+        }
+        if (chunks) {
+            for (const chunk of chunks) {
+                result.set(chunk, offset);
+                offset += chunk.length;
+            }
         }
         return result;
     }

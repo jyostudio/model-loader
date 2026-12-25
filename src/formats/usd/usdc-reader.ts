@@ -654,6 +654,7 @@ class CrateFile {
             context: "TOKENS 区"
         });
         const tokens: string[] = [];
+        const decoder = new TextDecoder("utf-8");
         let pos = 0;
         while (pos < blob.length && tokens.length < count) {
             let end = pos;
@@ -664,7 +665,7 @@ class CrateFile {
             }
             const tokenBytes = blob.subarray(pos, end);
             if (tokenBytes.length > MAX_STRING_BYTES) throw new RangeError("USDC TOKENS: 单个 token 超过长度限制。");
-            tokens.push(new TextDecoder("utf-8").decode(tokenBytes));
+            tokens.push(decoder.decode(tokenBytes));
             pos = end + 1;
         }
         if (tokens.length !== count) {
@@ -1526,45 +1527,59 @@ class CrateFile {
         if (!width) throw new Error(`USDLoader: 无法确定 USDC 类型 ${TYPE_NAMES[typeCode]} 的宽度（${context}）。`);
         const bytes = this.getSlice(off, width, context);
         const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        return this.decodeFixedElementFromView(typeCode, view, 0, context);
+    }
+
+    /**
+     * 从已建立的 DataView 的指定偏移解码一个固定宽度元素。
+     * 数组解码先对整个数组做一次范围校验，再逐元素调用本方法，
+     * 避免为每个元素创建 getSlice 子视图和新的 DataView。
+     *
+     * @param typeCode Crate 值类型码。
+     * @param view 覆盖整个值区域（或当前数组切片）的 DataView。
+     * @param off 元素相对 view 起点的字节偏移。
+     * @param context 用于错误定位的上下文。
+     */
+    private decodeFixedElementFromView(typeCode: number, view: DataView, off: number, context: string): any {
         switch (typeCode) {
-            case VT.Bool: return bytes[0] !== 0;
-            case VT.UChar: return bytes[0];
-            case VT.Int: return view.getInt32(0, true);
-            case VT.UInt: return view.getUint32(0, true);
-            case VT.Int64: return Number(view.getBigInt64(0, true));
-            case VT.UInt64: return Number(view.getBigUint64(0, true));
-            case VT.Half: return halfToNumber(view.getUint16(0, true));
-            case VT.Float: return view.getFloat32(0, true);
-            case VT.Double: return view.getFloat64(0, true);
+            case VT.Bool: return view.getUint8(off) !== 0;
+            case VT.UChar: return view.getUint8(off);
+            case VT.Int: return view.getInt32(off, true);
+            case VT.UInt: return view.getUint32(off, true);
+            case VT.Int64: return Number(view.getBigInt64(off, true));
+            case VT.UInt64: return Number(view.getBigUint64(off, true));
+            case VT.Half: return halfToNumber(view.getUint16(off, true));
+            case VT.Float: return view.getFloat32(off, true);
+            case VT.Double: return view.getFloat64(off, true);
             case VT.TimeCode:
-            case VT.Duration: return view.getFloat64(0, true);
-            case VT.Int2: return [view.getInt32(0, true), view.getInt32(4, true)];
-            case VT.Int3: return [view.getInt32(0, true), view.getInt32(4, true), view.getInt32(8, true)];
-            case VT.Int4: return [view.getInt32(0, true), view.getInt32(4, true), view.getInt32(8, true), view.getInt32(12, true)];
-            case VT.Float2: return [view.getFloat32(0, true), view.getFloat32(4, true)];
-            case VT.Float3: return [view.getFloat32(0, true), view.getFloat32(4, true), view.getFloat32(8, true)];
-            case VT.Float4: return [view.getFloat32(0, true), view.getFloat32(4, true), view.getFloat32(8, true), view.getFloat32(12, true)];
-            case VT.Double2: return [view.getFloat64(0, true), view.getFloat64(8, true)];
-            case VT.Double3: return [view.getFloat64(0, true), view.getFloat64(8, true), view.getFloat64(16, true)];
-            case VT.Double4: return [view.getFloat64(0, true), view.getFloat64(8, true), view.getFloat64(16, true), view.getFloat64(24, true)];
-            case VT.Half2: return [halfToNumber(view.getUint16(0, true)), halfToNumber(view.getUint16(2, true))];
-            case VT.Half3: return [halfToNumber(view.getUint16(0, true)), halfToNumber(view.getUint16(2, true)), halfToNumber(view.getUint16(4, true))];
-            case VT.Half4: return [halfToNumber(view.getUint16(0, true)), halfToNumber(view.getUint16(2, true)), halfToNumber(view.getUint16(4, true)), halfToNumber(view.getUint16(6, true))];
-            case VT.Quatd: return [view.getFloat64(24, true), view.getFloat64(0, true), view.getFloat64(8, true), view.getFloat64(16, true)];
-            case VT.Quatf: return [view.getFloat32(12, true), view.getFloat32(0, true), view.getFloat32(4, true), view.getFloat32(8, true)];
-            case VT.Quath: return [halfToNumber(view.getUint16(6, true)), halfToNumber(view.getUint16(0, true)), halfToNumber(view.getUint16(2, true)), halfToNumber(view.getUint16(4, true))];
+            case VT.Duration: return view.getFloat64(off, true);
+            case VT.Int2: return [view.getInt32(off, true), view.getInt32(off + 4, true)];
+            case VT.Int3: return [view.getInt32(off, true), view.getInt32(off + 4, true), view.getInt32(off + 8, true)];
+            case VT.Int4: return [view.getInt32(off, true), view.getInt32(off + 4, true), view.getInt32(off + 8, true), view.getInt32(off + 12, true)];
+            case VT.Float2: return [view.getFloat32(off, true), view.getFloat32(off + 4, true)];
+            case VT.Float3: return [view.getFloat32(off, true), view.getFloat32(off + 4, true), view.getFloat32(off + 8, true)];
+            case VT.Float4: return [view.getFloat32(off, true), view.getFloat32(off + 4, true), view.getFloat32(off + 8, true), view.getFloat32(off + 12, true)];
+            case VT.Double2: return [view.getFloat64(off, true), view.getFloat64(off + 8, true)];
+            case VT.Double3: return [view.getFloat64(off, true), view.getFloat64(off + 8, true), view.getFloat64(off + 16, true)];
+            case VT.Double4: return [view.getFloat64(off, true), view.getFloat64(off + 8, true), view.getFloat64(off + 16, true), view.getFloat64(off + 24, true)];
+            case VT.Half2: return [halfToNumber(view.getUint16(off, true)), halfToNumber(view.getUint16(off + 2, true))];
+            case VT.Half3: return [halfToNumber(view.getUint16(off, true)), halfToNumber(view.getUint16(off + 2, true)), halfToNumber(view.getUint16(off + 4, true))];
+            case VT.Half4: return [halfToNumber(view.getUint16(off, true)), halfToNumber(view.getUint16(off + 2, true)), halfToNumber(view.getUint16(off + 4, true)), halfToNumber(view.getUint16(off + 6, true))];
+            case VT.Quatd: return [view.getFloat64(off + 24, true), view.getFloat64(off, true), view.getFloat64(off + 8, true), view.getFloat64(off + 16, true)];
+            case VT.Quatf: return [view.getFloat32(off + 12, true), view.getFloat32(off, true), view.getFloat32(off + 4, true), view.getFloat32(off + 8, true)];
+            case VT.Quath: return [halfToNumber(view.getUint16(off + 6, true)), halfToNumber(view.getUint16(off, true)), halfToNumber(view.getUint16(off + 2, true)), halfToNumber(view.getUint16(off + 4, true))];
             case VT.Matrix2d: return [
-                [view.getFloat64(0, true), view.getFloat64(8, true)],
-                [view.getFloat64(16, true), view.getFloat64(24, true)]
+                [view.getFloat64(off, true), view.getFloat64(off + 8, true)],
+                [view.getFloat64(off + 16, true), view.getFloat64(off + 24, true)]
             ];
             case VT.Matrix3d: {
                 const rows: number[][] = [];
-                for (let r = 0; r < 3; r++) rows.push([0, 1, 2].map(c => view.getFloat64((r * 3 + c) * 8, true)));
+                for (let r = 0; r < 3; r++) rows.push([0, 1, 2].map(c => view.getFloat64(off + (r * 3 + c) * 8, true)));
                 return rows;
             }
             case VT.Matrix4d: {
                 const rows: number[][] = [];
-                for (let r = 0; r < 4; r++) rows.push([0, 1, 2, 3].map(c => view.getFloat64((r * 4 + c) * 8, true)));
+                for (let r = 0; r < 4; r++) rows.push([0, 1, 2, 3].map(c => view.getFloat64(off + (r * 4 + c) * 8, true)));
                 return rows;
             }
             default:
@@ -2095,25 +2110,84 @@ class CrateFile {
         if (count * width > MAX_SECTION_BYTES) {
             throw new RangeError(`USDC 数值错误（${context}）：数组字节数 ${count * width} 超过安全上限。`);
         }
-        const bytes = this.getSlice(dataOff, count * width, context);
-        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        // 先按原逻辑校验数组整体范围；随后直接复用主 DataView，
+        // 用文件逻辑偏移 dataOff + i*width 读取，避免每元素建子视图。
+        this.getSlice(dataOff, count * width, context);
+        const view = this.view;
         const out = new Array(count);
         if (typeCode === VT.String) {
-            for (let i = 0; i < count; i++) out[i] = this.stringAt(view.getUint32(i * 4, true), context);
+            for (let i = 0; i < count; i++) out[i] = this.stringAt(view.getUint32(dataOff + i * 4, true), context);
             return out;
         }
         if (typeCode === VT.Token) {
-            for (let i = 0; i < count; i++) out[i] = this.tokenAt(view.getUint32(i * 4, true), context);
+            for (let i = 0; i < count; i++) out[i] = this.tokenAt(view.getUint32(dataOff + i * 4, true), context);
             return out;
         }
         if (typeCode === VT.Asset) {
-            for (let i = 0; i < count; i++) out[i] = this.stringAt(view.getUint32(i * 4, true), context);
+            for (let i = 0; i < count; i++) out[i] = this.stringAt(view.getUint32(dataOff + i * 4, true), context);
             return out;
         }
-        for (let i = 0; i < count; i++) {
-            out[i] = this.decodeFixedElement(typeCode, dataOff + i * width, context);
+        const offBase = dataOff;
+        switch (typeCode) {
+            case VT.Bool: {
+                const bytes = this.bytes;
+                for (let i = 0; i < count; i++) out[i] = bytes[offBase + i] !== 0;
+                return out;
+            }
+            case VT.UChar: {
+                const bytes = this.bytes;
+                for (let i = 0; i < count; i++) out[i] = bytes[offBase + i];
+                return out;
+            }
+            case VT.Int: {
+                for (let i = 0, o = offBase; i < count; i++, o += 4) out[i] = view.getInt32(o, true);
+                return out;
+            }
+            case VT.UInt: {
+                for (let i = 0, o = offBase; i < count; i++, o += 4) out[i] = view.getUint32(o, true);
+                return out;
+            }
+            case VT.Int64: {
+                for (let i = 0, o = offBase; i < count; i++, o += 8) out[i] = Number(view.getBigInt64(o, true));
+                return out;
+            }
+            case VT.UInt64: {
+                for (let i = 0, o = offBase; i < count; i++, o += 8) out[i] = Number(view.getBigUint64(o, true));
+                return out;
+            }
+            case VT.Half: {
+                for (let i = 0, o = offBase; i < count; i++, o += 2) out[i] = halfToNumber(view.getUint16(o, true));
+                return out;
+            }
+            case VT.Float: {
+                for (let i = 0, o = offBase; i < count; i++, o += 4) out[i] = view.getFloat32(o, true);
+                return out;
+            }
+            case VT.Double:
+            case VT.TimeCode:
+            case VT.Duration: {
+                for (let i = 0, o = offBase; i < count; i++, o += 8) out[i] = view.getFloat64(o, true);
+                return out;
+            }
+            case VT.Float2: {
+                for (let i = 0, o = offBase; i < count; i++, o += 8) out[i] = [view.getFloat32(o, true), view.getFloat32(o + 4, true)];
+                return out;
+            }
+            case VT.Float3: {
+                for (let i = 0, o = offBase; i < count; i++, o += 12) out[i] = [view.getFloat32(o, true), view.getFloat32(o + 4, true), view.getFloat32(o + 8, true)];
+                return out;
+            }
+            case VT.Float4: {
+                for (let i = 0, o = offBase; i < count; i++, o += 16) out[i] = [view.getFloat32(o, true), view.getFloat32(o + 4, true), view.getFloat32(o + 8, true), view.getFloat32(o + 12, true)];
+                return out;
+            }
+            default: {
+                for (let i = 0; i < count; i++) {
+                    out[i] = this.decodeFixedElementFromView(typeCode, view, offBase + i * width, context);
+                }
+                return out;
+            }
         }
-        return out;
     }
 
     /**

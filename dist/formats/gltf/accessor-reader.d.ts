@@ -105,10 +105,12 @@ export declare class GLTFAccessorReader {
     private readonly bufferViewCache;
     /** 各 bufferView 的 meshopt 解压状态与回退字节可用标记。 */
     private readonly meshoptViewStates;
-    /** 按 accessor 索引缓存的已校验布局。 */
+    /** 按 accessor 索引缓存的已校验布局（数组直索引，避免热路径 Map 查找）。 */
     private readonly layoutCache;
-    /** 按 accessor 索引缓存的解码结果。 */
+    /** 按 accessor 索引缓存的解码结果（数组直索引）。 */
     private readonly valueCache;
+    /** 由本 reader 分配且当前缓存的数组 → accessor 索引；零拷贝视图不登记。 */
+    private readonly ownedDecoded;
     /** 由外部压缩解码器临时注入的 accessor 数据。 */
     private readonly externalValues;
     /** 无 bufferView 的零初始化 accessor 允许的最大组件数量。 */
@@ -137,6 +139,20 @@ export declare class GLTFAccessorReader {
      * @param values 外部解码得到的 accessor 数据表；省略时清空当前注入数据。
      */
     setExternalAccessorValues(values?: Map<number, AccessorArray>): void;
+    /**
+     * 判断指定 accessor 当前是否由外部解码器（KHR_draco_mesh_compression）临时覆盖。
+     * 调用方可据此决定能否信任归一化整数解码结果的有限性/非负性保证。
+     * @param index accessor 在文档中的索引。
+     */
+    hasExternalAccessorValue(index: number): boolean;
+    /**
+     * 将本 reader 新分配并缓存的数组所有权移交给调用方（单实例网格输出直接接管）。
+     * 零拷贝视图与外部解码结果不会被移交；移交后同 accessor 的下次读取会重新解码，
+     * 因而不会让多个输出对象共享同一个可变数组。
+     * @param value 先前由 readAccessor 返回的数组。
+     * @returns 是否成功移交所有权。
+     */
+    takeOwnedAccessorValue(value: AccessorArray): boolean;
     /** 已实际解码的 EXT_meshopt_compression bufferView 索引（用于模型元数据）。 */
     getMeshoptDecodedBufferViewIndices(): number[];
     /** 校验全部 bufferView 与 accessor 定义（不分配解码缓冲）。 */
@@ -174,6 +190,16 @@ export declare class GLTFAccessorReader {
      * @param index accessor 在文档中的索引。
      */
     readAccessor(index: number): AccessorArray;
+    /**
+     * 使用与组件类型匹配的 TypedArray 视图解码非矩阵 base 数据，避免逐组件 DataView 回调。
+     * 覆盖紧打包与按 byteStride 交错的常见布局；列填充矩阵、非对齐视图和小端以外的宿主
+     * 回退到通用 DataView 路径。归一化转换的数值与 `<componentType>` 规范逐项一致。
+     * @param layout 已校验的 accessor 布局。
+     * @param view 提供基础数据的 bufferView。
+     * @param output 已按输出类型分配的数组。
+     * @returns 是否已完成 base 数据解码（sparse 覆盖仍由调用方处理）。
+     */
+    private decodeBaseWithTypedArrays;
     /**
      * 将 accessor 读为数字数组，便于动画、权重等同时兼容浮点与整数 accessor。
      * @param index accessor 在文档中的索引。

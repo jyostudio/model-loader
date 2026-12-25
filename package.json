@@ -1,6 +1,6 @@
 {
   "name": "@jyostudio/model-loader",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "面向浏览器与 Node.js 的纯 TypeScript 3D 模型加载库，支持 OBJ/MTL、FBX、glTF/GLB、STL、PLY、3MF、COLLADA、3DS、STEP、IGES 与 USD（USDA/USDC/USDZ）。",
   "keywords": [
     "3d",
@@ -113,14 +113,15 @@
     "test:step": "node test/step-regression.mjs",
     "test:iges": "node test/iges-regression.mjs",
     "test:usd": "node test/usd-regression.mjs",
+    "test:opt": "node test/optimizations-regression.mjs",
     "test:loader": "node test/model-loader-regression.mjs",
     "test:formats": "node test/format-consistency.mjs",
     "test:perf": "node --expose-gc test/perf-regression.mjs",
     "test:fbx": "node test/fbx-regression.mjs",
     "test:fbx-skin": "node test/fbx-skin-regression.mjs",
     "test:fbx:compat": "node test/fbx-compatibility.mjs",
-    "test:fast": "npm run build:types && npm run build:js && npm run test:utils && npm run test:animation && npm run test:core && npm run test:formats && npm run test:loader && npm run test:perf",
-    "test": "npm run build:types && npm run build:js && npm run test:types && npm run test:core && npm run test:animation && npm run test:utils && npm run test:gltf && npm run test:stl-ply && npm run test:3mf-3ds && npm run test:3mf-ext && npm run test:3ds-kf && npm run test:dae && npm run test:step && npm run test:iges && npm run test:usd && npm run test:loader && npm run test:formats && npm run test:perf && npm run test:fbx-skin && npm run test:fbx && npm run test:fbx:compat"
+    "test:fast": "npm run build:types && npm run build:js && npm run test:utils && npm run test:animation && npm run test:core && npm run test:formats && npm run test:loader && npm run test:opt && npm run test:perf",
+    "test": "npm run build:types && npm run build:js && npm run test:types && npm run test:core && npm run test:animation && npm run test:utils && npm run test:gltf && npm run test:opt && npm run test:stl-ply && npm run test:3mf-3ds && npm run test:3mf-ext && npm run test:3ds-kf && npm run test:dae && npm run test:step && npm run test:iges && npm run test:usd && npm run test:loader && npm run test:formats && npm run test:perf && npm run test:fbx-skin && npm run test:fbx && npm run test:fbx:compat"
   },
   "dependencies": {
     "@jyostudio/io": "^0.2.1",

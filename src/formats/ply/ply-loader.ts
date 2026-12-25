@@ -1,8 +1,34 @@
-import { GeometryType, type Mesh, type Model } from "../../core/model.js";
+import { GeometryType, type Face, type Mesh, type Model } from "../../core/model.js";
 import type { ModelLoadOptions } from "../../core/load-options.js";
 import { BinaryReader, decodeLatin1, decodeText, encodeText, toUint8Array } from "../../utils/binary.js";
-import { MeshBuilder, type AddFaceOptions } from "../../utils/geometry.js";
 import { basenameFromPath, requireResource } from "../../utils/resource.js";
+
+/** 空索引数组（所有缺省面属性共享，语义与 MeshBuilder.build 的空数组一致）。 */
+const EMPTY_INDEX_ARRAY = new Uint32Array(0);
+
+/**
+ * 将已校验的数值索引列表复制为新 Uint32Array（每个面/属性拥有独立数组）。
+ * @param values 索引列表。
+ * @returns 新的 Uint32Array。
+ */
+function copyIndicesToUint32(values: ArrayLike<number>): Uint32Array {
+    if (values instanceof Uint32Array) return values.slice();
+    const out = new Uint32Array(values.length);
+    for (let i = 0; i < out.length; i++) out[i] = values[i];
+    return out;
+}
+
+/**
+ * 创建重复填充同一索引的 Uint32Array。
+ * @param value 填充值。
+ * @param count 数组长度。
+ * @returns 新的 Uint32Array。
+ */
+function filledUint32(value: number, count: number): Uint32Array {
+    const out = new Uint32Array(count);
+    out.fill(value);
+    return out;
+}
 
 /** PLY 文件头声明的编码。 */
 export type PLYEncoding = "ascii" | "binary_little_endian" | "binary_big_endian";
@@ -844,9 +870,9 @@ interface VertexData {
 
 interface RawFace {
     /** 构成该面的顶点索引。 */
-    indices: number[];
+    indices: Uint32Array;
     /** 可选的逐面顶点纹理坐标（每顶点 UV 两个分量）。 */
-    texcoords?: number[];
+    texcoords?: Float32Array;
     /** 该面是否带有文件声明的逐面法线。 */
     hasNormal: boolean;
     /** 逐面法线向量（XYZ）。 */
@@ -1130,8 +1156,8 @@ export class PLYLoader {
                 const faceColorStride = faceColorSpec ? (faceColorSpec.a ? 4 : 3) : 0;
                 for (let ri = 0; ri < el.count; ri++) {
                     try {
-                        let indices: number[] | null = null;
-                        let texcoords: number[] | undefined;
+                        let indices: Uint32Array | null = null;
+                        let texcoords: Float32Array | undefined;
                         let fnx = 0, fny = 0, fnz = 0;
                         const faceColor: number[] | undefined = hasColor ? new Array<number>(faceColorStride) : undefined;
                         for (const prop of el.properties) {
@@ -1141,22 +1167,30 @@ export class PLYLoader {
                                 if (role === "indices") {
                                     if (count < 3) throw new Error(`面只有 ${count} 个顶点（少于 3，退化面）。`);
                                     reader.ensureListCapacity(count, prop.itemTypeDef!);
-                                    const arr = new Array<number>(count);
-                                    const seen = new Set<number>();
+                                    const arr = new Uint32Array(count);
+                                    // 四面以上的多边形才需要哈希去重；绝大多数三角形面用 1/2 次显式比较即可，
+                                    // 避免逐面创建 Set，同时保持首次重复索引的报错位置与文本。
+                                    const seen = count > 3 ? new Set<number>() : undefined;
                                     for (let j = 0; j < count; j++) {
                                         const raw = reader.readScalar(prop.itemTypeDef!);
                                         const idx = raw;
                                         if (!Number.isInteger(idx) || idx < 0 || idx >= vertexCount) {
                                             throw new Error(`顶点索引越界或非法：${idx}（顶点数 ${vertexCount}）。`);
                                         }
-                                        if (seen.has(idx)) throw new Error(`面包含重复顶点索引 ${idx}（退化面）。`);
-                                        seen.add(idx);
+                                        if (seen) {
+                                            if (seen.has(idx)) throw new Error(`面包含重复顶点索引 ${idx}（退化面）。`);
+                                            seen.add(idx);
+                                        } else {
+                                            for (let k = 0; k < j; k++) {
+                                                if (arr[k] === idx) throw new Error(`面包含重复顶点索引 ${idx}（退化面）。`);
+                                            }
+                                        }
                                         arr[j] = idx;
                                     }
                                     indices = arr;
                                 } else if (role === "texcoord") {
                                     reader.ensureListCapacity(count, prop.itemTypeDef!);
-                                    const arr = new Array<number>(count);
+                                    const arr = new Float32Array(count);
                                     for (let j = 0; j < count; j++) {
                                         const value = reader.readScalar(prop.itemTypeDef!);
                                         arr[j] = validateFloat32Value(value, `属性 "${prop.name}"`);
@@ -1300,85 +1334,9 @@ export class PLYLoader {
         (raw: number, prop: PlyPropertyDef, floatScale: number): number =>
             prop.typeDef!.kind === "float" ? raw * floatScale : raw / 255;
 
-        const builder = new MeshBuilder();
-        for (let i = 0; i < vdata.count; i++) {
-            const o = i * 3;
-            builder.addVertex(vdata.positions[o], vdata.positions[o + 1], vdata.positions[o + 2], 1);
-        }
-        if (vdata.normals) {
-            for (let i = 0; i < vdata.count; i++) {
-                const o = i * 3;
-                builder.addNormal(vdata.normals[o], vdata.normals[o + 1], vdata.normals[o + 2]);
-            }
-        }
-        if (vdata.uvs) {
-            for (let i = 0; i < vdata.count; i++) {
-                const o = i * 2;
-                builder.addUV(vdata.uvs[o], vdata.uvs[o + 1]);
-            }
-        }
-        if (vdata.colors && vdata.colorSpec) {
-            const spec = vdata.colorSpec;
-            for (let i = 0; i < vdata.count; i++) {
-                const o = i * vdata.colorStride;
-                const r = normalizeColor(vdata.colors[o], spec.r, vertexFloatColorScale);
-                const g = normalizeColor(vdata.colors[o + 1], spec.g, vertexFloatColorScale);
-                const b = normalizeColor(vdata.colors[o + 2], spec.b, vertexFloatColorScale);
-                if (spec.a) {
-                    builder.addColor(r, g, b, normalizeColor(vdata.colors[o + 3], spec.a, vertexFloatColorScale));
-                } else {
-                    builder.addColor(r, g, b);
-                }
-            }
-        }
-
-        if (fdata) {
-            for (let fi = 0; fi < fdata.faces.length; fi++) {
-                const face = fdata.faces[fi];
-                const indices = face.indices;
-                const n = indices.length;
-                const faceOptions: AddFaceOptions = {};
-                if (face.hasNormal && face.normal) {
-                    const ni = builder.addNormal(face.normal[0], face.normal[1], face.normal[2]);
-                    const ids = new Array<number>(n);
-                    ids.fill(ni);
-                    faceOptions.normals = ids;
-                } else if (vdata.normals) {
-                    faceOptions.normals = indices;
-                }
-                if (face.texcoords) {
-                    const uvIds = new Array<number>(n);
-                    for (let k = 0; k < n; k++) {
-                        uvIds[k] = builder.addUV(face.texcoords[k * 2], face.texcoords[k * 2 + 1]);
-                    }
-                    faceOptions.uvs = uvIds;
-                } else if (vdata.uvs) {
-                    faceOptions.uvs = indices;
-                }
-                if (face.color && fdata.colorSpec) {
-                    const spec = fdata.colorSpec;
-                    const r = normalizeColor(face.color[0], spec.r, faceFloatColorScale);
-                    const g = normalizeColor(face.color[1], spec.g, faceFloatColorScale);
-                    const b = normalizeColor(face.color[2], spec.b, faceFloatColorScale);
-                    const ci = spec.a
-                        ? builder.addColor(r, g, b, normalizeColor(face.color[3], spec.a, faceFloatColorScale))
-                        : builder.addColor(r, g, b);
-                    const ids = new Array<number>(n);
-                    ids.fill(ci);
-                    faceOptions.colors = ids;
-                } else if (vdata.colors) {
-                    faceOptions.colors = indices;
-                }
-                builder.addFace(indices, faceOptions);
-            }
-        }
-        if (edata) {
-            for (const [v1, v2] of edata.edges) builder.addLine([v1, v2]);
-        }
         const faceCount = fdata?.count ?? 0;
         const edgeCount = edata?.count ?? 0;
         const isPointCloud = faceCount === 0 && edgeCount === 0 && vdata.count > 0;
-        // 点云直接在结果网格上构造 points，避免每个点经过 addPoint 临时数组 + build 再复制一次。
         let meshType = GeometryType.Mesh;
         let geometryType: "mesh" | "pointCloud" | "line" = "mesh";
         if (isPointCloud) {
@@ -1389,7 +1347,171 @@ export class PLYLoader {
             geometryType = "line";
         }
         const meshName = options.name ?? "PLY";
-        const mesh: Mesh = builder.build(meshName, meshType);
+
+        // 直接构造最终 Mesh：按 MeshBuilder 的插入顺序（顶点、法线、UV、颜色、面、边）
+        // 预先确定各属性总量并写入 TypedArray，避免通用构建器的 number[] 中转与面选项对象。
+        // MeshBuilder 此前未启用任何去重，因此各索引一一对应递增，输出字段与原先逐项一致。
+        const vertices = new Float32Array(vdata.count * 4);
+        for (let i = 0, src = 0, dst = 0; i < vdata.count; i++, src += 3, dst += 4) {
+            vertices[dst] = vdata.positions[src];
+            vertices[dst + 1] = vdata.positions[src + 1];
+            vertices[dst + 2] = vdata.positions[src + 2];
+            vertices[dst + 3] = 1;
+        }
+
+        let normalTotal = vdata.normals ? vdata.count : 0;
+        let uvTotal = vdata.uvs ? vdata.count : 0;
+        let colorTotal = vdata.colors && vdata.colorSpec ? vdata.count : 0;
+        if (fdata) {
+            for (let fi = 0; fi < fdata.faces.length; fi++) {
+                const face = fdata.faces[fi];
+                const n = face.indices.length;
+                if (face.hasNormal && face.normal) normalTotal++;
+                if (face.texcoords) uvTotal += n;
+                if (face.color && fdata.colorSpec) colorTotal++;
+            }
+        }
+
+        // 仅顶点法线/UV 且没有逐面追加时，vdata 数组不再被任何其他输出引用，
+        // 可直接移交所有权，避免一次无意义的复制与额外分配。
+        const reuseVertexNormals = vdata.normals !== undefined && normalTotal === vdata.count;
+        const normalData = normalTotal > 0
+            ? (reuseVertexNormals ? vdata.normals! : new Float32Array(normalTotal * 3))
+            : undefined;
+        if (normalData && !reuseVertexNormals && vdata.normals) normalData.set(vdata.normals);
+        let normalCursor = vdata.normals ? vdata.count : 0;
+
+        const reuseVertexUvs = vdata.uvs !== undefined && uvTotal === vdata.count;
+        const uvData = uvTotal > 0
+            ? (reuseVertexUvs ? vdata.uvs! : new Float32Array(uvTotal * 2))
+            : undefined;
+        if (uvData && !reuseVertexUvs && vdata.uvs) uvData.set(vdata.uvs);
+        let uvCursor = vdata.uvs ? vdata.count : 0;
+
+        const colorData = colorTotal > 0 ? new Float32Array(colorTotal * 3) : undefined;
+        let colorCursor = 0;
+        const hasAlpha = colorTotal > 0 && (
+            (vdata.count > 0 && vdata.colorSpec?.a !== undefined) ||
+            (fdata !== undefined && fdata.faces.length > 0 && fdata.colorSpec?.a !== undefined)
+        );
+        const colorAlphaData = hasAlpha ? new Float32Array(colorTotal) : undefined;
+        if (colorAlphaData) colorAlphaData.fill(1);
+        const appendColor =
+            /**
+             * 追加一个归一化颜色并返回其顺序索引。
+             * @param r 红色分量。
+             * @param g 绿色分量。
+             * @param b 蓝色分量。
+             * @param a 可选透明度。
+             * @returns 颜色索引。
+             */
+            (r: number, g: number, b: number, a?: number): number => {
+                const index = colorCursor++;
+                const o = index * 3;
+                colorData![o] = r;
+                colorData![o + 1] = g;
+                colorData![o + 2] = b;
+                if (a !== undefined && colorAlphaData) colorAlphaData[index] = a;
+                return index;
+            };
+        if (vdata.colors && vdata.colorSpec) {
+            const spec = vdata.colorSpec;
+            for (let i = 0; i < vdata.count; i++) {
+                const o = i * vdata.colorStride;
+                const r = normalizeColor(vdata.colors[o], spec.r, vertexFloatColorScale);
+                const g = normalizeColor(vdata.colors[o + 1], spec.g, vertexFloatColorScale);
+                const b = normalizeColor(vdata.colors[o + 2], spec.b, vertexFloatColorScale);
+                appendColor(
+                    r, g, b,
+                    spec.a ? normalizeColor(vdata.colors[o + 3], spec.a, vertexFloatColorScale) : undefined
+                );
+            }
+        }
+
+        const faces: Face[] = [];
+        if (fdata) {
+            faces.length = fdata.faces.length;
+            for (let fi = 0; fi < fdata.faces.length; fi++) {
+                const face = fdata.faces[fi];
+                const indices = face.indices;
+                const n = indices.length;
+                // RawFace 不对外暴露；indices 直接移交为输出 face.vertexIndices，
+                // 不再额外复制一份 Uint32Array（其余属性数组仍各自独立复制）。
+                const vertexIndices = indices;
+                let normalIndices: Uint32Array;
+                if (face.hasNormal && face.normal) {
+                    const ni = normalCursor++;
+                    const o = ni * 3;
+                    normalData![o] = face.normal[0];
+                    normalData![o + 1] = face.normal[1];
+                    normalData![o + 2] = face.normal[2];
+                    normalIndices = filledUint32(ni, n);
+                } else if (vdata.normals) {
+                    normalIndices = copyIndicesToUint32(indices);
+                } else {
+                    normalIndices = EMPTY_INDEX_ARRAY;
+                }
+                let textureIndices: Uint32Array;
+                if (face.texcoords) {
+                    const start = uvCursor;
+                    for (let k = 0; k < n; k++) {
+                        const o = uvCursor * 2;
+                        uvData![o] = face.texcoords[k * 2];
+                        uvData![o + 1] = face.texcoords[k * 2 + 1];
+                        uvCursor++;
+                    }
+                    textureIndices = new Uint32Array(n);
+                    for (let k = 0; k < n; k++) textureIndices[k] = start + k;
+                } else if (vdata.uvs) {
+                    textureIndices = copyIndicesToUint32(indices);
+                } else {
+                    textureIndices = EMPTY_INDEX_ARRAY;
+                }
+                let colorIndices: Uint32Array | undefined;
+                if (face.color && fdata.colorSpec) {
+                    const spec = fdata.colorSpec;
+                    const r = normalizeColor(face.color[0], spec.r, faceFloatColorScale);
+                    const g = normalizeColor(face.color[1], spec.g, faceFloatColorScale);
+                    const b = normalizeColor(face.color[2], spec.b, faceFloatColorScale);
+                    const ci = appendColor(
+                        r, g, b,
+                        spec.a ? normalizeColor(face.color[3], spec.a, faceFloatColorScale) : undefined
+                    );
+                    colorIndices = filledUint32(ci, n);
+                } else if (vdata.colors) {
+                    colorIndices = copyIndicesToUint32(indices);
+                }
+                const outFace: any = {
+                    vertexIndices,
+                    textureIndices,
+                    normalIndices
+                };
+                if (colorIndices) outFace.colorIndices = colorIndices;
+                outFace.tangentIndices = EMPTY_INDEX_ARRAY;
+                faces[fi] = outFace as Face;
+            }
+        }
+
+        const mesh: Mesh = {
+            type: meshType,
+            name: meshName,
+            vertices,
+            faces,
+            points: [],
+            lines: edata ? edata.edges.map(([v1, v2]) => [v1, v2]) : [],
+            curves: [],
+            curves2D: [],
+            surfaces: [],
+            connectivities: [],
+            specialCurves: [],
+            specialPoints: []
+        };
+        if (uvData) mesh.textureCoordinates = uvData;
+        if (normalData) mesh.normals = normalData;
+        if (colorData) {
+            mesh.colors = colorData;
+            if (colorAlphaData) mesh.colorAlphas = colorAlphaData;
+        }
         if (isPointCloud) {
             const points = new Array<number[]>(vdata.count);
             for (let i = 0; i < vdata.count; i++) points[i] = [i];

@@ -41,6 +41,10 @@ import {
     type TextureMap,
     type UVSet
 } from "../../core/index.js";
+import {
+    defineLazyProperty,
+    markKeyframesDerivedFromTracks
+} from "../../core/lazy-property.js";
 import type { ModelLoadOptions, ModelResourceData } from "../../core/load-options.js";
 import {
     MeshBuilder,
@@ -239,11 +243,24 @@ function parseFloatNumbers(text: string, context: string, expectedCount?: number
         if (i >= length) break;
         const start = i;
         const firstCode = text.charCodeAt(i);
-        if (firstCode === 43 || firstCode === 45) i++; // + / -
+        let fast = true;
+        let negative = false;
+        let mantissa = 0;
+        let fractionDigits = 0;
+        let exponent = 0;
+        if (firstCode === 43 || firstCode === 45) {
+            negative = firstCode === 45;
+            i++; // + / -
+        }
         let digits = 0;
         while (i < length) {
             const code = text.charCodeAt(i);
             if (code < 48 || code > 57) break;
+            if (fast) {
+                const digit = code - 48;
+                if (mantissa > (Number.MAX_SAFE_INTEGER - digit) / 10) fast = false;
+                else mantissa = mantissa * 10 + digit;
+            }
             i++;
             digits++;
         }
@@ -252,6 +269,12 @@ function parseFloatNumbers(text: string, context: string, expectedCount?: number
             while (i < length) {
                 const code = text.charCodeAt(i);
                 if (code < 48 || code > 57) break;
+                if (fast) {
+                    const digit = code - 48;
+                    if (mantissa > (Number.MAX_SAFE_INTEGER - digit) / 10) fast = false;
+                    else mantissa = mantissa * 10 + digit;
+                    fractionDigits++;
+                }
                 i++;
                 digits++;
             }
@@ -261,24 +284,51 @@ function parseFloatNumbers(text: string, context: string, expectedCount?: number
         }
         if (i < length && (text.charCodeAt(i) === 69 || text.charCodeAt(i) === 101)) { // E / e
             i++;
-            if (i < length && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) i++;
+            let exponentNegative = false;
+            if (i < length && (text.charCodeAt(i) === 43 || text.charCodeAt(i) === 45)) {
+                exponentNegative = text.charCodeAt(i) === 45;
+                i++;
+            }
             let exponentDigits = 0;
             while (i < length) {
                 const code = text.charCodeAt(i);
                 if (code < 48 || code > 57) break;
+                if (fast) {
+                    exponent = exponent * 10 + (code - 48);
+                    if (exponent > 1000) fast = false;
+                }
                 i++;
                 exponentDigits++;
             }
             if (exponentDigits === 0) {
                 fail(context, `非法浮点指数（偏移 ${start}）："${text.slice(start, Math.min(length, start + 24))}"。`);
             }
+            if (fast && exponentNegative) exponent = -exponent;
         }
         if (i < length && !isXmlWhitespace(text.charCodeAt(i))) {
             fail(context, `浮点数组中包含非法字符 "${text[i]}"（偏移 ${i}）。`);
         }
-        const token = text.slice(start, i);
-        const value = Number(token);
-        if (!Number.isFinite(value)) fail(context, `非有限浮点数 "${token}"（偏移 ${start}）。`);
+        let value: number | undefined;
+        if (fast) {
+            // 在尾数 ≤ 2^53 且十进制指数落在 ±22 时，乘/除 10^k 的两个操作数均精确可表示，
+            // 单次 IEEE 运算的舍入结果与 Number(token) 一致；其余情况全部回退原字符串解析。
+            const decimalExponent = exponent - fractionDigits;
+            if (decimalExponent >= -22 && decimalExponent <= 22) {
+                if (mantissa === 0) {
+                    value = negative ? -0 : 0;
+                } else {
+                    const magnitude = decimalExponent >= 0
+                        ? mantissa * (10 ** decimalExponent)
+                        : mantissa / (10 ** -decimalExponent);
+                    value = negative ? -magnitude : magnitude;
+                }
+            }
+        }
+        if (value === undefined) {
+            const token = text.slice(start, i);
+            value = Number(token);
+            if (!Number.isFinite(value)) fail(context, `非有限浮点数 "${token}"（偏移 ${start}）。`);
+        }
         if (expectedCount !== undefined) {
             if (count >= expectedCount) {
                 fail(context, `浮点数量超过声明的 count=${expectedCount}。`);
@@ -313,16 +363,24 @@ function parseIntegerNumbers(text: string, context: string, allowNegative: boole
         while (i < length && isXmlWhitespace(text.charCodeAt(i))) i++;
         if (i >= length) break;
         const start = i;
+        let negative = false;
         if (text.charCodeAt(i) === 45) {
             if (!allowNegative) fail(context, `不允许负整数（偏移 ${i}）。`);
             i++;
+            negative = true;
         } else if (text.charCodeAt(i) === 43) {
             fail(context, `整数列表不允许 '+' 前缀（偏移 ${i}）。`);
         }
+        let magnitude = 0;
+        let overflow = false;
         let digits = 0;
         while (i < length) {
             const code = text.charCodeAt(i);
             if (code < 48 || code > 57) break;
+            if (!overflow) {
+                magnitude = magnitude * 10 + (code - 48);
+                if (magnitude > Number.MAX_SAFE_INTEGER) overflow = true;
+            }
             i++;
             digits++;
         }
@@ -330,10 +388,15 @@ function parseIntegerNumbers(text: string, context: string, allowNegative: boole
         if (i < length && !isXmlWhitespace(text.charCodeAt(i))) {
             fail(context, `整数数组中包含非法字符 "${text[i]}"（偏移 ${i}）。`);
         }
-        const token = text.slice(start, i);
-        const value = Number(token);
-        if (!Number.isSafeInteger(value)) fail(context, `整数越界 "${token}"（偏移 ${start}）。`);
-        if (!allowNegative && value < 0) fail(context, `不允许负整数 "${token}"。`);
+        let value: number;
+        if (overflow) {
+            const token = text.slice(start, i);
+            value = Number(token);
+            if (!Number.isSafeInteger(value)) fail(context, `整数越界 "${token}"（偏移 ${start}）。`);
+        } else {
+            value = negative ? -magnitude : magnitude;
+        }
+        if (!allowNegative && value < 0) fail(context, `不允许负整数 "${text.slice(start, i)}"。`);
         result.push(value);
     }
     return result;
@@ -5394,9 +5457,13 @@ function getSinglePArray(
     context: string,
     allowNegative: boolean
 ): number[] {
-    const pEls = children(element, "p");
-    if (pEls.length > 1) fail(context, "图元包含多个 <p>。");
-    return pEls.length === 1 ? parseIntegerNumbers(getXmlText(pEls[0]), `${context}/p`, allowNegative) : [];
+    let pEl: XmlElement | undefined;
+    for (const nested of element.children) {
+        if (nested.localName !== "p") continue;
+        if (pEl) fail(context, "图元包含多个 <p>。");
+        pEl = nested;
+    }
+    return pEl ? parseIntegerNumbers(getXmlText(pEl), `${context}/p`, allowNegative) : [];
 }
 
 /**
@@ -5992,6 +6059,123 @@ class MeshAssembler {
     }
 
     /**
+     * 为不读取位置坐标的三角形/多边形顶点角写入全部属性层，返回连续角编号。
+     * 与 addCorner 的属性层顺序相同，但不会读取 x/y/z、创建 [x,y,z] 参数、闭包或 EmittedCorner 对象；
+     * 位置索引仍在 getVertex 中按原规则校验并缓存，POSITION source 只在顶点缓存 miss 时读取。
+     * @param bindings 图元编译后的绑定。
+     * @param p 包含该角的交错 `<p>` 索引数组。
+     * @param rawCornerIndex 要处理的顶点角在 `<p>` 中的下标。
+     * @param context 索引或读取错误时用于定位的上下文。
+     * @returns 该角的连续编号，与 addCorner 返回的 `.corner` 相同。
+     */
+    public addCornerIndex(
+        bindings: CompiledBindings,
+        p: number[],
+        rawCornerIndex: number,
+        context: string
+    ): number {
+        const base = rawCornerIndex * bindings.stride;
+        const rawVertexIndex = p[base + bindings.position.offset];
+        const positionStream = bindings.position.source;
+        const vertex = this.getVertex(rawVertexIndex, positionStream, context);
+
+        for (const set of this.layers.normalSets) {
+            const binding = bindings.normals.get(set);
+            let nx = 0, ny = 0, nz = 0;
+            if (binding) {
+                const index = binding.mode === "vertex" ? rawVertexIndex : p[base + binding.offset];
+                nx = readStreamComponent(binding.source, index, 0);
+                ny = readStreamComponent(binding.source, index, 1);
+                nz = readStreamComponent(binding.source, index, 2);
+            }
+            if (set === this.layers.primaryNormal) {
+                this.builder.addNormal(nx, ny, nz);
+            } else {
+                const target = this.normalSecondary.get(set);
+                if (target) target.push(nx, ny, nz);
+            }
+        }
+        for (const set of this.layers.uvSets) {
+            const binding = bindings.uv.get(set);
+            let u = 0, v = 0;
+            let w: number | undefined;
+            if (binding) {
+                const index = binding.mode === "vertex" ? rawVertexIndex : p[base + binding.offset];
+                u = readStreamComponent(binding.source, index, 0);
+                v = readStreamComponent(binding.source, index, 1);
+                if (binding.source.componentCount >= 3) {
+                    w = readStreamComponent(binding.source, index, 2);
+                }
+            }
+            if (set === this.layers.primaryUv) {
+                this.builder.addUV(u, v, w);
+            } else {
+                this.uvSecondary.get(set)?.push(u, v);
+            }
+        }
+        for (const set of this.layers.colorSets) {
+            const binding = bindings.colors.get(set);
+            let r = 0, g = 0, b = 0;
+            let a: number | undefined;
+            if (binding) {
+                const index = binding.mode === "vertex" ? rawVertexIndex : p[base + binding.offset];
+                r = readStreamComponent(binding.source, index, 0);
+                g = readStreamComponent(binding.source, index, 1);
+                b = readStreamComponent(binding.source, index, 2);
+                if (binding.source.componentCount >= 4) {
+                    a = readStreamComponent(binding.source, index, 3);
+                }
+            }
+            if (set === this.layers.primaryColor) {
+                this.builder.addColor(r, g, b, a);
+            } else {
+                const data = this.colorSecondary.get(set);
+                if (data) {
+                    data.colors.push(r, g, b);
+                    if (a !== undefined) {
+                        data.hasAlpha = true;
+                        data.alphas.push(a);
+                    } else {
+                        data.alphas.push(1);
+                    }
+                }
+            }
+        }
+        for (const set of this.layers.tangentSets) {
+            const binding = bindings.tangents.get(set);
+            let tx = 0, ty = 0, tz = 0, tw = 1;
+            if (binding) {
+                const index = binding.mode === "vertex" ? rawVertexIndex : p[base + binding.offset];
+                tx = readStreamComponent(binding.source, index, 0);
+                ty = readStreamComponent(binding.source, index, 1);
+                tz = readStreamComponent(binding.source, index, 2);
+                if (binding.source.componentCount >= 4) {
+                    tw = readStreamComponent(binding.source, index, 3);
+                }
+            }
+            if (set === this.layers.primaryTangent) {
+                this.builder.addTangent(tx, ty, tz, tw);
+            } else {
+                this.tangentSecondary.get(set)?.push(tx, ty, tz, tw);
+            }
+        }
+        for (const set of this.layers.binormalSets) {
+            const binding = bindings.binormals.get(set);
+            let bx = 0, by = 0, bz = 0;
+            if (binding) {
+                const index = binding.mode === "vertex" ? rawVertexIndex : p[base + binding.offset];
+                bx = readStreamComponent(binding.source, index, 0);
+                by = readStreamComponent(binding.source, index, 1);
+                bz = readStreamComponent(binding.source, index, 2);
+            }
+            this.binormalData.get(set)?.push(bx, by, bz);
+        }
+        const corner = this.cornerCount++;
+        this.cornerVertexIndices[corner] = vertex;
+        return corner;
+    }
+
+    /**
      * 用一组已写入的顶点角创建一个面：按角编号映射到输出顶点索引，并在主层存在对应绑定时把角索引作为法线、UV、颜色、切线索引及副法线索引传给 `MeshBuilder.addFace`，同时附带材质符号与分组名。
      * @param corners 按环绕顺序排列的顶点角编号（`addCorner` 的返回值）。
      * @param bindings 该图元的编译后绑定，用于判断主层是否存在对应属性。
@@ -6297,9 +6481,9 @@ function emitGeometryPrimitives(
             const cornerCount = p.length / bindings.stride;
             for (let c = 0; c < cornerCount; c += 3) {
                 const corners = [
-                    assembler.addCorner(bindings, p, c, label).corner,
-                    assembler.addCorner(bindings, p, c + 1, label).corner,
-                    assembler.addCorner(bindings, p, c + 2, label).corner
+                    assembler.addCornerIndex(bindings, p, c, label),
+                    assembler.addCornerIndex(bindings, p, c + 1, label),
+                    assembler.addCornerIndex(bindings, p, c + 2, label)
                 ];
                 assembler.makeFace(corners, bindings, material, group);
             }
@@ -6310,7 +6494,7 @@ function emitGeometryPrimitives(
             for (const polygonSize of vcount) {
                 const corners: number[] = [];
                 for (let k = 0; k < polygonSize; k++) {
-                    corners.push(assembler.addCorner(bindings, p, cornerOffset++, label).corner);
+                    corners.push(assembler.addCornerIndex(bindings, p, cornerOffset++, label));
                 }
                 assembler.makeFace(corners, bindings, material, group);
             }
@@ -6393,7 +6577,7 @@ function emitGeometryPrimitives(
                         flush();
                         continue;
                     }
-                    stripCorners.push(assembler.addCorner(bindings, p, c, `${label}/p[${pIndex}]`).corner);
+                    stripCorners.push(assembler.addCornerIndex(bindings, p, c, `${label}/p[${pIndex}]`));
                 }
                 flush();
             }
@@ -9814,12 +9998,6 @@ function cloneTemplateMesh(template: Mesh, name: string): Mesh {
         clone.colorSets[0].colors = clone.colors;
         if (clone.colorAlphas) clone.colorSets[0].colorAlphas = clone.colorAlphas;
     }
-    for (let i = 0; i < clone.faces.length; i++) {
-        const sourceFace = template.faces[i] as any;
-        if (sourceFace?.binormalIndices) {
-            (clone.faces[i] as any).binormalIndices = Uint32Array.from(sourceFace.binormalIndices);
-        }
-    }
     return clone;
 }
 
@@ -9993,6 +10171,28 @@ function resolveMaterialSymbol(
 }
 
 /**
+ * 按实例缓存材质符号的最终解析结果；第一次仍调用 resolveMaterialSymbol 完成占位材质注册和警告，后续相同符号直接复用。
+ * @param symbol 几何体 primitive 上声明的材质符号。
+ * @param bindings 当前实例的材质绑定表。
+ * @param context 解析上下文。
+ * @param cache 本次实例内 symbol → 最终材质名的缓存。
+ * @returns 最终材质名。
+ */
+function resolveMaterialSymbolCached(
+    symbol: string,
+    bindings: Map<string, string>,
+    context: ParseContext,
+    cache: Map<string, string>
+): string {
+    let resolved = cache.get(symbol);
+    if (resolved === undefined) {
+        resolved = resolveMaterialSymbol(symbol, bindings, context);
+        cache.set(symbol, resolved);
+    }
+    return resolved;
+}
+
+/**
  * 从 `<instance_geometry>` 或 `<instance_controller>` 下读取 `<bind_material>/<technique_common>/<instance_material>`，构建 `symbol` 到材质名的绑定表；缺少 `symbol` 或 `target` 会调用 `fail` 报错，`target` 去掉 `#` 后优先经 `context.materialNameById` 解析，其次认可 `model.materials` 中已有键，未找到时记录警告并沿用 target 文本。
  * @param instanceEl 承载 `bind_material` 的实例元素（`instance_geometry` 或 `instance_controller`）。
  * @param context 解析上下文，用于按 id 查材质名、检查 `model.materials` 并记录警告。
@@ -10045,9 +10245,10 @@ function instantiateGeometry(
     context.meshNameCounts.set(template.id, count + 1);
     const meshName = count === 0 ? template.name : `${template.name}#${count + 1}`;
     const clone = cloneTemplateMesh(template.mesh, meshName);
+    const materialSymbolCache = new Map<string, string>();
     for (const face of clone.faces) {
         if (face.material !== undefined) {
-            face.material = resolveMaterialSymbol(face.material, bindings, context);
+            face.material = resolveMaterialSymbolCached(face.material, bindings, context, materialSymbolCache);
         }
     }
     applyWorldTransform(clone, world);
@@ -11112,9 +11313,10 @@ function processScene(root: XmlElement, context: ParseContext): void {
                     const bindings = parseBindMaterial(nested, context, label);
                     const meshName = allocateMeshName(context, template);
                     const mesh = cloneTemplateMesh(template.mesh, meshName);
+                    const materialSymbolCache = new Map<string, string>();
                     for (const face of mesh.faces) {
                         if (face.material !== undefined) {
-                            face.material = resolveMaterialSymbol(face.material, bindings, context);
+                            face.material = resolveMaterialSymbolCached(face.material, bindings, context, materialSymbolCache);
                         }
                     }
                     applyMorphControllersToMesh(mesh, template, chain, context, label);
@@ -13484,11 +13686,23 @@ function buildAnimationClips(root: XmlElement, context: ParseContext): void {
         }
         for (const message of skippedMessages) context.addWarning(message);
 
-        const keyframes: Keyframe[] = [];
-        const nodeKeyframes: NodeKeyframe[] = [];
         const boneTracks: AnimationBoneTrack[] = [];
         const nodeTracks: AnimationNodeTrack[] = [];
         const matrixTracks: any[] = [];
+        let hasLegacyBoneKeyframes = false;
+        let hasLegacyNodeKeyframes = false;
+        const legacyKeyframeSources: Array<{
+            /** 节点在场景节点数组中的索引。 */
+            sceneIndex: number;
+            /** 源节点 ID（若有）。 */
+            nodeId?: string;
+            /** 该节点对应的全部全局骨骼槽位。 */
+            jointSlots: number[];
+            /** 该轨道重采样后的时间点。 */
+            times: ArrayLike<number>;
+            /** 给定时间的本地矩阵采样函数。 */
+            sampleTransform: (time: number) => Float32Array;
+        }> = [];
         let duration = 0;
         for (const [sceneIndex, bindings] of nodeBindingsByScene) {
             const record = state.recordsBySceneIndex.get(sceneIndex);
@@ -13556,23 +13770,61 @@ function buildAnimationClips(root: XmlElement, context: ParseContext): void {
                 }
                 boneTracks.push(boneTrack);
             }
-            for (const time of evaluated.times) {
-                if (time > duration) duration = time;
-                const transform = evaluated.sampleTransform(time);
-                if (jointSlots.length > 0) {
-                    for (const boneIndex of jointSlots) {
-                        keyframes.push({ boneIndex, time, transform });
-                    }
-                } else {
-                    nodeKeyframes.push({
-                        nodeIndex: sceneIndex,
-                        ...(record.id !== undefined ? { nodeId: record.id } : {}),
-                        time,
-                        transform
-                    });
+            // 旧式 keyframes/nodeKeyframes 仅为兼容消费者保留，首次读取时再采样。
+            if (evaluated.times.length > 0) {
+                for (const time of evaluated.times) {
+                    if (time > duration) duration = time;
                 }
+                legacyKeyframeSources.push({
+                    sceneIndex,
+                    ...(record.id !== undefined ? { nodeId: record.id } : {}),
+                    jointSlots,
+                    times: evaluated.times,
+                    sampleTransform: evaluated.sampleTransform
+                });
+                if (jointSlots.length > 0) hasLegacyBoneKeyframes = true;
+                else hasLegacyNodeKeyframes = true;
             }
         }
+
+        let legacyKeyframesCache: {
+            /** 骨骼关键帧。 */
+            keyframes: Keyframe[];
+            /** 非骨骼节点关键帧。 */
+            nodeKeyframes: NodeKeyframe[];
+        } | undefined;
+        const materializeLegacyKeyframes = (): {
+            /** 骨骼关键帧。 */
+            keyframes: Keyframe[];
+            /** 非骨骼节点关键帧。 */
+            nodeKeyframes: NodeKeyframe[];
+        } => {
+            if (legacyKeyframesCache) return legacyKeyframesCache;
+            const keyframes: Keyframe[] = [];
+            const nodeKeyframes: NodeKeyframe[] = [];
+            for (const source of legacyKeyframeSources) {
+                for (let i = 0; i < source.times.length; i++) {
+                    const time = source.times[i];
+                    const transform = source.sampleTransform(time);
+                    if (source.jointSlots.length > 0) {
+                        for (const boneIndex of source.jointSlots) {
+                            keyframes.push({ boneIndex, time, transform });
+                        }
+                    } else {
+                        nodeKeyframes.push({
+                            nodeIndex: source.sceneIndex,
+                            ...(source.nodeId !== undefined ? { nodeId: source.nodeId } : {}),
+                            time,
+                            transform
+                        });
+                    }
+                }
+            }
+            keyframes.sort((a, b) => (a.time - b.time) || (a.boneIndex - b.boneIndex));
+            nodeKeyframes.sort((a, b) => (a.time - b.time) || (a.nodeIndex - b.nodeIndex));
+            legacyKeyframesCache = { keyframes, nodeKeyframes };
+            return legacyKeyframesCache;
+        };
 
         // 相机 / 灯光属性轨道（镜头参数、灯光颜色/强度/衰减等）。
         const propertyTracks: any[] = [];
@@ -13624,12 +13876,6 @@ function buildAnimationClips(root: XmlElement, context: ParseContext): void {
                 componentCount: components,
                 interpolation
             };
-            const keyframesList = dedupTimes.map((time, index) => ({
-                time,
-                ...(components === 1
-                    ? { value: values[index] }
-                    : { value: values.slice(index * components, (index + 1) * components) })
-            }));
             const targetIndices: number[] = [];
             if (binding.targetType === "camera" && context.model.cameras) {
                 context.model.cameras.forEach((camera, index) => {
@@ -13647,10 +13893,18 @@ function buildAnimationClips(root: XmlElement, context: ParseContext): void {
                 sourceProperty: binding.sourceProperty,
                 originalTarget: binding.channel.targetText,
                 channelData,
-                keyframes: keyframesList,
+                keyframes: undefined,
                 daeSampler: serializeDaeSampler(sampler),
                 ...(targetIndices.length > 0 ? { targetIndex: targetIndices[0], targetIndices } : {})
             };
+            const keyframeTimes = dedupTimes.slice();
+            const keyframeValues = values.slice();
+            defineLazyProperty(track, "keyframes", () => keyframeTimes.map((time, index) => ({
+                time,
+                ...(components === 1
+                    ? { value: keyframeValues[index] }
+                    : { value: keyframeValues.slice(index * components, (index + 1) * components) })
+            })));
             propertyTracks.push(track);
         }
 
@@ -13746,9 +14000,14 @@ function buildAnimationClips(root: XmlElement, context: ParseContext): void {
                 const track: MorphWeightTrack = {
                     channelId: `${controllerId}:weights:${targetIndex}`,
                     channel: morph.targetIds[targetIndex],
-                    keyframes: dedupTimes.map((time, index) => ({ time, weight: values[index] })),
+                    keyframes: undefined as any,
                     channelData
                 };
+                const keyframeTimes = dedupTimes.slice();
+                const keyframeValues = values.slice();
+                defineLazyProperty(track, "keyframes", () =>
+                    keyframeTimes.map((time, index) => ({ time, weight: keyframeValues[index] }))
+                );
                 (track as any).controllerId = controllerId;
                 (track as any).targetIndex = targetIndex;
                 if (meshIndices.length > 0) {
@@ -13759,8 +14018,6 @@ function buildAnimationClips(root: XmlElement, context: ParseContext): void {
             }
         }
 
-        keyframes.sort((a, b) => (a.time - b.time) || (a.boneIndex - b.boneIndex));
-        nodeKeyframes.sort((a, b) => (a.time - b.time) || (a.nodeIndex - b.nodeIndex));
         if (clipRange?.end !== undefined && clipRange.end > duration) duration = clipRange.end;
         if (duration < 0) duration = 0;
         const base = baseName && baseName.length > 0 ? baseName : "Animation";
@@ -13774,9 +14031,13 @@ function buildAnimationClips(root: XmlElement, context: ParseContext): void {
         const clip: AnimationClip = {
             name: clipName,
             duration,
-            keyframes
+            keyframes: undefined as any
         };
-        if (nodeKeyframes.length > 0) clip.nodeKeyframes = nodeKeyframes;
+        defineLazyProperty(clip, "keyframes", () => materializeLegacyKeyframes().keyframes);
+        if (hasLegacyNodeKeyframes) {
+            defineLazyProperty(clip, "nodeKeyframes", () => materializeLegacyKeyframes().nodeKeyframes);
+        }
+        if (hasLegacyBoneKeyframes) markKeyframesDerivedFromTracks(clip);
         if (morphWeightTracks.length > 0) clip.morphWeightTracks = morphWeightTracks;
         if (boneTracks.length > 0) clip.boneTracks = boneTracks;
         if (nodeTracks.length > 0) clip.nodeTracks = nodeTracks;
@@ -13794,7 +14055,7 @@ function buildAnimationClips(root: XmlElement, context: ParseContext): void {
                     targetId: track.targetId,
                     property: track.property,
                     sourceProperty: track.sourceProperty,
-                    keyCount: track.keyframes.length,
+                    keyCount: track.channelData.times.length,
                     channelId: `${track.targetType}:${track.targetId}:${track.property}`
                 });
             }

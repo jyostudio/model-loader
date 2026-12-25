@@ -29,9 +29,9 @@ export type AnimationInterpolation = "LINEAR" | "STEP" | "CUBICSPLINE";
  * - rotation 通道为四元数 (x, y, z, w)，其余通道为 3 分量（或标量权重）。
  */
 export interface AnimationChannelData {
-    /** 关键帧时间数组，单位与动画片段时长一致。 */
+    /** 关键帧时间数组，单位与动画片段时长一致；可能直接复用输入 buffer 的只读视图，调用方不应原地修改。 */
     times: Float32Array;
-    /** 按关键帧顺序排列的通道分量；CUBICSPLINE 每帧按入切线、值、出切线排列。 */
+    /** 按关键帧顺序排列的通道分量；CUBICSPLINE 每帧按入切线、值、出切线排列；可能复用输入 buffer 的只读视图。 */
     values: Float32Array;
     /** 每个关键帧的分量数（旋转为 4，平移/缩放为 3，Morph 权重为 1）。 */
     componentCount: number;
@@ -210,6 +210,10 @@ export declare class AnimationSampler {
     private boneCount;
     /** 按骨骼索引组织的关键帧列表（已按时间排序） */
     private keyframesByBone;
+    /** 是否已从 `clip.keyframes` 建立旧式关键帧索引；按需建立，避免仅用精确轨道时触发惰性烘焙。 */
+    private keyframesIndexed;
+    /** `clip.keyframes` 是否由精确 `boneTracks` 派生（可由精确轨道完整替代）。 */
+    private readonly legacyKeyframesDerivedFromTracks;
     /** 按骨骼索引组织的、已校验的精确通道轨道（支持 STEP/CUBICSPLINE 原样求值） */
     private boneTracks;
     /** 按节点索引组织的、已校验的精确通道轨道（非骨骼节点） */
@@ -254,6 +258,12 @@ export declare class AnimationSampler {
      * @throws {RangeError} 当 time 不是有限数值时抛出
      */
     sample(time: number, loop?: boolean): Map<number, Matrix>;
+    /**
+     * 按需建立 `clip.keyframes` 的按骨骼索引（只触发一次惰性烘焙）。
+     * @param boneIdx 要读取关键帧列表的骨骼索引。
+     * @returns 该骨骼按时间排序的关键帧列表；不存在时为空数组。
+     */
+    private getLegacyKeyframesForBone;
     /**
      * 采样非骨骼场景节点在指定时间点的本地变换。
      * 仅当 clip.nodeTracks 中存在该节点时返回矩阵；否则返回 undefined。

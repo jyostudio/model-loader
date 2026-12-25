@@ -1,7 +1,7 @@
-import { GeometryType, type Mesh, type Model } from "../../core/model.js";
+import { GeometryType, type Face, type Mesh, type Model } from "../../core/model.js";
 import type { ModelLoadOptions } from "../../core/load-options.js";
 import { decodeLatin1, decodeText, toUint8Array } from "../../utils/binary.js";
-import { MeshBuilder } from "../../utils/geometry.js";
+import { FloatTupleCache } from "../../utils/float-tuple-cache.js";
 import { basenameFromPath, requireResource } from "../../utils/resource.js";
 
 /** 二进制 STL 属性字的颜色解释方式。 */
@@ -79,7 +79,22 @@ interface MutableWarningLog {
 }
 
 const MAX_WARNINGS = 64;
-const FLOAT_PATTERN = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+/**
+ * 判断 token 是否与纯 ASCII 小写关键字相等（无分配）；非 ASCII 字符回退到原 toLowerCase 语义。
+ * @param token 输入 token。
+ * @param keyword 全小写关键字。
+ */
+function equalsAsciiKeyword(token: string, keyword: string): boolean {
+    const len = token.length;
+    if (len !== keyword.length) return false;
+    for (let i = 0; i < len; i++) {
+        let code = token.charCodeAt(i);
+        if (code >= 0x80) return token.toLowerCase() === keyword;
+        if (code >= 65 && code <= 90) code += 32;
+        if (code !== keyword.charCodeAt(i)) return false;
+    }
+    return true;
+}
 
 /**
  * 追加一条解析警告并累计警告总数（超出上限时只计数，不再保存消息文本）。
@@ -97,7 +112,50 @@ function addWarning(log: MutableWarningLog, message: string): void {
  * @returns 解析出的数值；格式非法时返回 NaN。
  */
 function decodeFloatToken(token: string): number {
-    if (!FLOAT_PATTERN.test(token)) return Number.NaN;
+    // 严格等价于原 FLOAT_PATTERN 的正则语法校验（但无正则引擎开销），再交给 Number 确保相同的舍入。
+    const len = token.length;
+    if (len === 0) return Number.NaN;
+    let i = 0;
+    let code = token.charCodeAt(0);
+    if (code === 43 || code === 45) {
+        i++;
+        if (i >= len) return Number.NaN;
+    }
+    let digits = 0;
+    while (i < len) {
+        code = token.charCodeAt(i);
+        if (code < 48 || code > 57) break;
+        i++;
+        digits++;
+    }
+    if (i < len && token.charCodeAt(i) === 46) {
+        i++;
+        while (i < len) {
+            code = token.charCodeAt(i);
+            if (code < 48 || code > 57) break;
+            i++;
+            digits++;
+        }
+    }
+    if (digits === 0) return Number.NaN;
+    if (i < len) {
+        code = token.charCodeAt(i);
+        if (code === 101 || code === 69) {
+            i++;
+            if (i < len) {
+                code = token.charCodeAt(i);
+                if (code === 43 || code === 45) i++;
+            }
+            const expStart = i;
+            while (i < len) {
+                code = token.charCodeAt(i);
+                if (code < 48 || code > 57) break;
+                i++;
+            }
+            if (i === expStart) return Number.NaN;
+        }
+    }
+    if (i !== len) return Number.NaN;
     return Number(token);
 }
 
@@ -151,7 +209,8 @@ function isUsableSourceNormal(normal: readonly [number, number, number] | null):
 function computeCrossNormal(
     ax: number, ay: number, az: number,
     bx: number, by: number, bz: number,
-    cx: number, cy: number, cz: number
+    cx: number, cy: number, cz: number,
+    out?: [number, number, number]
 ): [number, number, number] | null {
     const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
     const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
@@ -164,49 +223,240 @@ function computeCrossNormal(
     const nz = a1x * a2y - a1y * a2x;
     const length = Math.hypot(nx, ny, nz);
     if (!(length > 0) || !Number.isFinite(length)) return null;
-    return [nx / length, ny / length, nz / length];
+    const result = out ?? [0, 0, 0];
+    result[0] = nx / length;
+    result[1] = ny / length;
+    result[2] = nz / length;
+    return result;
 }
 
 /**
- * 向网格构建器追加一个三角面，可附带逐面颜色。
- * @param builder 网格构建器。
- * @param points 依次排列的 9 个坐标分量（3 个顶点 × XYZ）。
- * @param normal 三角面使用的单位法线。
- * @param color 可选的 RGB 颜色（各分量 0..1）。
+ * 二进制 STL 的源法线已由 Float32 读取器产生，无需再次 Math.fround；
+ * 有限非零判定与通用 isUsableSourceNormal 在 Float32 输入上等价。
+ * @param normal 三分量法线。
+ * @returns 可用时返回 true。
  */
-function addTriangle(
-    builder: MeshBuilder,
-    points: readonly [number, number, number, number, number, number, number, number, number],
-    normal: readonly [number, number, number],
-    color?: readonly [number, number, number]
-): void {
-    const i0 = builder.addVertexUnique(points[0], points[1], points[2]);
-    const i1 = builder.addVertexUnique(points[3], points[4], points[5]);
-    const i2 = builder.addVertexUnique(points[6], points[7], points[8]);
-    const n0 = builder.addNormal(normal[0], normal[1], normal[2]);
-    const n1 = builder.addNormal(normal[0], normal[1], normal[2]);
-    const n2 = builder.addNormal(normal[0], normal[1], normal[2]);
-    if (color) {
-        const ci = builder.addColor(color[0], color[1], color[2]);
-        builder.addTriangle(i0, i1, i2, {
-            normals: [n0, n1, n2],
-            colors: [ci, ci, ci]
-        });
-    } else {
-        builder.addTriangle(i0, i1, i2, { normals: [n0, n1, n2] });
+function isUsableBinaryNormal(normal: readonly [number, number, number]): boolean {
+    const x = normal[0], y = normal[1], z = normal[2];
+    return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z) && (x !== 0 || y !== 0 || z !== 0);
+}
+
+/** 空索引数组（与 MeshBuilder.build 的空数组共享语义一致）。 */
+const EMPTY_INDEX_ARRAY = new Uint32Array(0);
+
+/**
+ * 可增长 Float32 缓冲。三角形写入阶段只追加，完成时裁切到实际长度。
+ */
+class Float32Vector {
+    /** 实际存储；长度可能大于 length。 */
+    public data: Float32Array;
+    /** 已写入的 float 数量。 */
+    public length = 0;
+
+    /**
+     * @param initialCapacity 初始 float 容量。
+     */
+    constructor(initialCapacity: number) {
+        this.data = new Float32Array(Math.max(4, initialCapacity));
+    }
+
+    /**
+     * 保证还能写入额外 float；不足时容量翻倍。
+     * @param additional 额外 float 数量。
+     */
+    private ensure(additional: number): void {
+        const needed = this.length + additional;
+        if (needed <= this.data.length) return;
+        let capacity = this.data.length;
+        while (capacity < needed) capacity *= 2;
+        const next = new Float32Array(capacity);
+        next.set(this.data.subarray(0, this.length));
+        this.data = next;
+    }
+
+    /**
+     * 追加三个分量。
+     * @param a 第一分量。
+     * @param b 第二分量。
+     * @param c 第三分量。
+     */
+    public append3(a: number, b: number, c: number): void {
+        this.ensure(3);
+        const o = this.length;
+        this.data[o] = a;
+        this.data[o + 1] = b;
+        this.data[o + 2] = c;
+        this.length = o + 3;
+    }
+
+    /**
+     * 追加四个分量。
+     * @param a 第一分量。
+     * @param b 第二分量。
+     * @param c 第三分量。
+     * @param d 第四分量。
+     */
+    public append4(a: number, b: number, c: number, d: number): void {
+        this.ensure(4);
+        const o = this.length;
+        this.data[o] = a;
+        this.data[o + 1] = b;
+        this.data[o + 2] = c;
+        this.data[o + 3] = d;
+        this.length = o + 4;
+    }
+
+    /**
+     * 返回实际使用部分的紧密 Float32Array（未浪费空间时复用当前缓冲）。
+     * @returns Float32Array。
+     */
+    public finish(): Float32Array {
+        return this.length === this.data.length ? this.data : this.data.slice(0, this.length);
     }
 }
 
 /**
- * 创建启用了位置、法线与颜色去重的网格构建器。
- * @returns 新建的网格构建器。
+ * STL 专用三角网格累加器：直接保留去重后的 Float32 顶点/法线/颜色缓冲与三角形面，
+ * 跳过通用 MeshBuilder 的中间对象与二次转换。其去重语义、首次插入顺序、面字段和
+ * 可选属性与原先 `MeshBuilder({dedupePositions, dedupeNormals, dedupeColors})` 完全一致。
  */
-function createBuilder(): MeshBuilder {
-    return new MeshBuilder({
-        dedupePositions: true,
-        dedupeNormals: true,
-        dedupeColors: true
-    });
+class StlMeshAccumulator {
+    /** 顶点位置（xyzw）去重表。 */
+    private readonly positionCache: FloatTupleCache;
+    /** 法线（xyz）去重表。 */
+    private readonly normalCache: FloatTupleCache;
+    /** 颜色（rgb）去重表；仅启用颜色时创建。 */
+    private readonly colorCache?: FloatTupleCache;
+    /** 顶点位置数据。 */
+    private readonly vertices: Float32Vector;
+    /** 法线数据。 */
+    private readonly normals: Float32Vector;
+    /** 颜色数据；仅启用颜色时创建。 */
+    private readonly colors?: Float32Vector;
+    /** 输出三角形面。 */
+    private readonly faces: Face[] = [];
+    /** 已写入的唯一顶点数量。 */
+    private vertexCount = 0;
+    /** 已写入的唯一法线数量。 */
+    private normalCount = 0;
+    /** 已写入的唯一颜色数量。 */
+    private colorCount = 0;
+
+    /**
+     * @param triangleCount 预期间隔的三角形数量（仅用于容量提示，可为 0）。
+     * @param withColor 是否允许写入逐面颜色。
+     */
+    constructor(triangleCount: number, withColor = false) {
+        const vertexFloats = Math.min(Math.max(12, triangleCount * 12), 1 << 22);
+        const normalFloats = Math.min(Math.max(3, triangleCount * 3), 1 << 22);
+        this.vertices = new Float32Vector(vertexFloats);
+        this.normals = new Float32Vector(normalFloats);
+        this.positionCache = new FloatTupleCache(4, Math.min(Math.max(64, triangleCount * 6), 1 << 21));
+        this.normalCache = new FloatTupleCache(3, Math.min(Math.max(64, triangleCount * 2), 1 << 21));
+        if (withColor) {
+            this.colors = new Float32Vector(normalFloats);
+            this.colorCache = new FloatTupleCache(3, Math.min(Math.max(64, triangleCount * 2), 1 << 21));
+        }
+    }
+
+    /**
+     * 按 Float32 精确值去重并追加顶点（w 固定为 1）。
+     * @param x X 坐标。
+     * @param y Y 坐标。
+     * @param z Z 坐标。
+     * @returns 顶点索引。
+     */
+    private addVertex(x: number, y: number, z: number): number {
+        const index = this.vertexCount;
+        const existing = this.positionCache.getOrAdd4(x, y, z, 1, index);
+        if (existing !== index) return existing;
+        this.vertices.append4(x, y, z, 1);
+        this.vertexCount++;
+        return index;
+    }
+
+    /**
+     * 按 Float32 精确值去重并追加法线。
+     * @param x X 分量。
+     * @param y Y 分量。
+     * @param z Z 分量。
+     * @returns 法线索引。
+     */
+    private addNormal(x: number, y: number, z: number): number {
+        const index = this.normalCount;
+        const existing = this.normalCache.getOrAdd3(x, y, z, index);
+        if (existing !== index) return existing;
+        this.normals.append3(x, y, z);
+        this.normalCount++;
+        return index;
+    }
+
+    /**
+     * 按 Float32 精确值去重并追加 RGB 颜色。
+     * @param r 红色分量。
+     * @param g 绿色分量。
+     * @param b 蓝色分量。
+     * @returns 颜色索引。
+     */
+    private addColor(r: number, g: number, b: number): number {
+        const index = this.colorCount;
+        const existing = this.colorCache!.getOrAdd3(r, g, b, index);
+        if (existing !== index) return existing;
+        this.colors!.append3(r, g, b);
+        this.colorCount++;
+        return index;
+    }
+
+    /**
+     * 追加一个三角形：三个顶点去重、一个共享法线去重，可选逐面颜色。
+     * @param points 9 个顶点坐标分量。
+     * @param normal 法线三分量。
+     * @param color 可选 RGB 颜色。
+     */
+    public addTriangle(
+        points: ArrayLike<number>,
+        normal: ArrayLike<number>,
+        color?: ArrayLike<number>
+    ): void {
+        const i0 = this.addVertex(points[0], points[1], points[2]);
+        const i1 = this.addVertex(points[3], points[4], points[5]);
+        const i2 = this.addVertex(points[6], points[7], points[8]);
+        const n = this.addNormal(normal[0], normal[1], normal[2]);
+        const ci = color ? this.addColor(color[0], color[1], color[2]) : -1;
+        const face: any = {
+            vertexIndices: Uint32Array.of(i0, i1, i2),
+            textureIndices: EMPTY_INDEX_ARRAY,
+            normalIndices: Uint32Array.of(n, n, n)
+        };
+        if (ci >= 0) face.colorIndices = Uint32Array.of(ci, ci, ci);
+        face.tangentIndices = EMPTY_INDEX_ARRAY;
+        this.faces.push(face as Face);
+    }
+
+    /**
+     * 生成最终 Mesh。
+     * @param name 网格名称。
+     * @returns 构建完成的 Mesh。
+     */
+    public build(name: string): Mesh {
+        const mesh: Mesh = {
+            type: GeometryType.Mesh,
+            name,
+            vertices: this.vertices.finish(),
+            faces: this.faces,
+            points: [],
+            lines: [],
+            curves: [],
+            curves2D: [],
+            surfaces: [],
+            connectivities: [],
+            specialCurves: [],
+            specialPoints: []
+        };
+        if (this.normals.length > 0) mesh.normals = this.normals.finish();
+        if (this.colors && this.colors.length > 0) mesh.colors = this.colors.finish();
+        return mesh;
+    }
 }
 
 /**
@@ -217,7 +467,6 @@ function createBuilder(): MeshBuilder {
  */
 function parseAsciiStl(text: string, options: STLLoadOptions): Model {
     const source = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-    const lines = source.split(/\r\n|\n|\r/);
     const log: MutableWarningLog = { warnings: [], count: 0 };
     const meshes: Mesh[] = [];
     const solids: STLSolidMetadata[] = [];
@@ -227,8 +476,8 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
     let firstDeclaration = "";
 
     interface ActiveSolid {
-        /** 当前 solid 的网格构建器。 */
-        builder: MeshBuilder;
+        /** 当前 solid 的专用网格累加器。 */
+        builder: StlMeshAccumulator;
         /** solid 名称。 */
         name: string;
         /** 名称来源：文件声明或自动生成。 */
@@ -258,6 +507,7 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
     }
     let solid: ActiveSolid | null = null;
     let facet: ActiveFacet | null = null;
+    const crossNormal: [number, number, number] = [0, 0, 0];
 
     const finishFacet =
     /**
@@ -274,7 +524,8 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
         const cross = computeCrossNormal(
             v[0], v[1], v[2],
             v[3], v[4], v[5],
-            v[6], v[7], v[8]
+            v[6], v[7], v[8],
+            crossNormal
         );
         if (!cross) {
             solid.skipped++;
@@ -289,8 +540,7 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
             usedNormal = cross;
             addWarning(log, `solid "${solid.name}" 第 ${solid.facetCount} 个三角面文件法线为零或非法，已改用几何叉积法线。`);
         }
-        addTriangle(
-            solid.builder,
+        solid.builder.addTriangle(
             v as unknown as readonly [number, number, number, number, number, number, number, number, number],
             usedNormal
         );
@@ -298,15 +548,32 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
         triangleCount++;
     };
 
-    for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-        const lineNo = lineIndex + 1;
-        const line = lines[lineIndex].trim();
+    // 按 \r\n、\n、\r 逐行扫描，不一次性创建整文件的行数组。
+    // 末尾换行与空文件仍产生一个末尾空行（由空行跳过逻辑等价处理），行号语义与原 split 一致。
+    let lineStart = 0;
+    let lineNo = 0;
+    while (lineStart <= source.length) {
+        lineNo++;
+        let lineEnd = lineStart;
+        while (lineEnd < source.length) {
+            const code = source.charCodeAt(lineEnd);
+            if (code === 10 || code === 13) break;
+            lineEnd++;
+        }
+        const line = source.slice(lineStart, lineEnd).trim();
+        if (lineEnd >= source.length) {
+            lineStart = source.length + 1;
+        } else if (source.charCodeAt(lineEnd) === 13 && source.charCodeAt(lineEnd + 1) === 10) {
+            lineStart = lineEnd + 2;
+        } else {
+            lineStart = lineEnd + 1;
+        }
         if (line.length === 0) continue;
         const tokens = line.split(/\s+/);
-        const keyword = tokens[0].toLowerCase();
+        const keyword = tokens[0];
 
         if (!solid) {
-            if (keyword !== "solid" || tokens.length < 1) {
+            if (!equalsAsciiKeyword(keyword, "solid") || tokens.length < 1) {
                 throw new Error(`STL ASCII 第 ${lineNo} 行: solid 之外出现意外内容 "${line.slice(0, 80)}"。`);
             }
             if (facet) throw new Error(`STL ASCII 第 ${lineNo} 行: 上一个 facet 未闭合。`);
@@ -317,7 +584,7 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
             const declaration = line;
             if (!firstDeclaration) firstDeclaration = declaration;
             solid = {
-                builder: createBuilder(),
+                builder: new StlMeshAccumulator(0),
                 name,
                 nameSource: generated ? "generated" : "solid",
                 declaration,
@@ -330,8 +597,8 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
         }
 
         if (!facet) {
-            if (keyword === "facet") {
-                if (tokens.length !== 5 || tokens[1].toLowerCase() !== "normal") {
+            if (equalsAsciiKeyword(keyword, "facet")) {
+                if (tokens.length !== 5 || !equalsAsciiKeyword(tokens[1], "normal")) {
                     throw new Error(`STL ASCII 第 ${lineNo} 行: 无效的 facet normal 声明 "${line}"; 需要 "facet normal nx ny nz"。`);
                 }
                 let normal: [number, number, number] | null = null;
@@ -350,9 +617,9 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
                 };
                 continue;
             }
-            if (keyword === "endsolid") {
+            if (equalsAsciiKeyword(keyword, "endsolid")) {
                 // endsolid 名称允许省略或与 solid 名不完全一致。
-                const mesh = solid.builder.build(solid.name, GeometryType.Mesh);
+                const mesh = solid.builder.build(solid.name);
                 meshes.push(mesh);
                 solids.push({
                     index: solid.index,
@@ -366,7 +633,7 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
                 solid = null;
                 continue;
             }
-            if (keyword === "solid") {
+            if (equalsAsciiKeyword(keyword, "solid")) {
                 throw new Error(`STL ASCII 第 ${lineNo} 行: 上一个 solid 缺少 endsolid。`);
             }
             throw new Error(`STL ASCII 第 ${lineNo} 行: solid 内出现意外内容 "${line.slice(0, 80)}"。`);
@@ -374,7 +641,7 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
 
         // 位于 facet 内
         if (!facet.hasOuterLoop) {
-            if (keyword !== "outer" || tokens.length !== 2 || tokens[1].toLowerCase() !== "loop") {
+            if (!equalsAsciiKeyword(keyword, "outer") || tokens.length !== 2 || !equalsAsciiKeyword(tokens[1], "loop")) {
                 throw new Error(`STL ASCII 第 ${lineNo} 行: facet 内需要 "outer loop"，实际为 "${line.slice(0, 80)}"。`);
             }
             facet.hasOuterLoop = true;
@@ -382,7 +649,7 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
         }
 
         if (!facet.loopClosed) {
-            if (keyword === "vertex") {
+            if (equalsAsciiKeyword(keyword, "vertex")) {
                 if (tokens.length !== 4) {
                     throw new Error(`STL ASCII 第 ${lineNo} 行: vertex 需要 3 个坐标，实际为 "${line.slice(0, 80)}"。`);
                 }
@@ -395,7 +662,7 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
                 facet.vertices.push(x, y, z);
                 continue;
             }
-            if (keyword === "endloop") {
+            if (equalsAsciiKeyword(keyword, "endloop")) {
                 if (tokens.length !== 1) {
                     throw new Error(`STL ASCII 第 ${lineNo} 行: endloop 行存在多余内容。`);
                 }
@@ -408,7 +675,7 @@ function parseAsciiStl(text: string, options: STLLoadOptions): Model {
             throw new Error(`STL ASCII 第 ${lineNo} 行: outer loop 内需要 vertex/endloop，实际为 "${line.slice(0, 80)}"。`);
         }
 
-        if (keyword === "endfacet") {
+        if (equalsAsciiKeyword(keyword, "endfacet")) {
             if (tokens.length !== 1) {
                 throw new Error(`STL ASCII 第 ${lineNo} 行: endfacet 行存在多余内容。`);
             }
@@ -495,6 +762,8 @@ function chooseBinaryColorConvention(
     convention: "viscam" | "materialise" | null;
     /** 颜色约定的判定来源。 */
     source: "option" | "detected" | "header" | "none";
+    /** 按选定约定实际可解码出颜色的三角形数量。 */
+    coloredTriangles: number;
 } {
     let nonzero = 0;
     let bit15Set = 0;
@@ -506,21 +775,25 @@ function chooseBinaryColorConvention(
         }
     }
     if (requested === "none") {
-        return { convention: null, source: "none" };
+        return { convention: null, source: "none", coloredTriangles: 0 };
     }
     if (requested === "viscam" || requested === "materialise") {
-        return { convention: requested, source: "option" };
+        return {
+            convention: requested,
+            source: "option",
+            coloredTriangles: requested === "viscam" ? bit15Set : words.length - bit15Set
+        };
     }
     if (nonzero === 0) {
-        return { convention: null, source: "none" };
+        return { convention: null, source: "none", coloredTriangles: 0 };
     }
     if (bit15Set === nonzero) {
-        return { convention: "viscam", source: "detected" };
+        return { convention: "viscam", source: "detected", coloredTriangles: bit15Set };
     }
     if (bit15Set === 0 && (/(?:^|[\s;,(])COLOR\s*=/i.test(header) || /(?:^|[\s;,(])MATERIAL\s*=/i.test(header) || /materialise\s+magics/i.test(header))) {
-        return { convention: "materialise", source: "header" };
+        return { convention: "materialise", source: "header", coloredTriangles: words.length - bit15Set };
     }
-    return { convention: null, source: "none" };
+    return { convention: null, source: "none", coloredTriangles: 0 };
 }
 
 /**
@@ -562,17 +835,13 @@ function parseBinaryStl(
 
     const requested = options.stlColorConvention ?? "auto";
     const chosen = chooseBinaryColorConvention(words, header, requested);
-    let coloredTriangles = 0;
-    if (chosen.convention) {
-        for (let i = 0; i < count; i++) {
-            if (decodeBinaryColor(words[i], chosen.convention)) coloredTriangles++;
-        }
-    }
+    const coloredTriangles = chosen.coloredTriangles;
 
-    const builder = createBuilder();
+    const builder = new StlMeshAccumulator(count, chosen.convention !== null && coloredTriangles > 0);
     let skippedDegenerate = 0;
     let triangleCount = 0;
     const fileNormal: [number, number, number] = [0, 0, 0];
+    const crossNormal: [number, number, number] = [0, 0, 0];
     const coords = new Float64Array(9);
 
     for (let i = 0; i < count; i++) {
@@ -590,7 +859,8 @@ function parseBinaryStl(
         const cross = computeCrossNormal(
             coords[0], coords[1], coords[2],
             coords[3], coords[4], coords[5],
-            coords[6], coords[7], coords[8]
+            coords[6], coords[7], coords[8],
+            crossNormal
         );
         if (!cross) {
             skippedDegenerate++;
@@ -598,7 +868,7 @@ function parseBinaryStl(
             continue;
         }
         let usedNormal: readonly [number, number, number];
-        if (isUsableSourceNormal(fileNormal)) {
+        if (isUsableBinaryNormal(fileNormal)) {
             usedNormal = fileNormal;
         } else {
             usedNormal = cross;
@@ -609,8 +879,7 @@ function parseBinaryStl(
             const rgb = decodeBinaryColor(words[i], chosen.convention);
             color = rgb ?? [1, 1, 1];
         }
-        addTriangle(
-            builder,
+        builder.addTriangle(
             coords as unknown as readonly [number, number, number, number, number, number, number, number, number],
             usedNormal,
             color
@@ -622,7 +891,7 @@ function parseBinaryStl(
     if (count === 0) {
         meshes = [];
     } else {
-        meshes = [builder.build(options.name ?? (header || "STL"), GeometryType.Mesh)];
+        meshes = [builder.build(options.name ?? (header || "STL"))];
     }
     const modelName = options.name ?? (header || "STL");
     const model: Model = {

@@ -3978,21 +3978,6 @@ class SceneBuilder {
         const builder = new MeshBuilder();
         for (const p of points) builder.addVertex(p[0], p[1], p[2], 1);
 
-        const faceRanges: Array<{ 
-            /**
-             * 该面在扁平面角索引中的起始位置。
-             */
-            start: number; 
-            /**
-             * 该面的顶点数量。
-             */
-            count: number }> = [];
-        let cursor = 0;
-        for (const count of counts) {
-            faceRanges.push({ start: cursor, count });
-            cursor += count;
-        }
-
         // UV 选择（写入的 primvar 优先；过程化 Gprim 回退到
         // 其生成的逐角点 UV）。
         let uvSelection = authoredPrimvars ? this.selectScenePrimvar(prim, "primvars:st", this.time, "faceVarying") : undefined;
@@ -4019,23 +4004,30 @@ class SceneBuilder {
         const colorSelection = authoredPrimvars ? this.selectScenePrimvar(prim, "primvars:displayColor", this.time, "constant") : undefined;
         const opacitySelection = authoredPrimvars ? this.selectScenePrimvar(prim, "primvars:displayOpacity", this.time, "constant") : undefined;
 
-        const uvIndicesPerFace: number[][] = [];
-        const normalIndicesPerFace: number[][] = [];
-        const colorIndicesPerFace: number[][] = [];
-        const pointIndicesPerFace: number[][] = [];
+        // 常规 primvar 路径（无过程化 cornerUVs/cornerNormals）可按面即时发射：
+        // 不再保存四组“每面数组的外层数组”，无 authored normals 时直接生成 Newell 法线。
+        // 过程化 corner 属性可能残缺，其错误优先级仍由下方收集路径统一保证。
+        const canStream = !useGeneratedUV && !useGeneratedNormals;
+        const uvIndicesPerFace: number[][] | undefined = canStream ? undefined : [];
+        const normalIndicesPerFace: number[][] | undefined = canStream ? undefined : [];
+        const colorIndicesPerFace: number[][] | undefined = canStream ? undefined : [];
+        const pointIndicesPerFace: number[][] | undefined = canStream ? undefined : [];
         const faceColorRows: Array<Array<[number, number, number, number]>> = [];
+        const hasColorOutput = colorSelection !== undefined || opacitySelection !== undefined;
         let hasAnyNormal = false;
-        let normalGenerated = false;
 
+        let cursor = 0;
         for (let faceIndex = 0; faceIndex < counts.length; faceIndex++) {
-            const range = faceRanges[faceIndex];
+            const count = counts[faceIndex];
+            const start = cursor;
+            cursor += count;
             const vIdx: number[] = [];
             const uvIdx: number[] = [];
             const nIdx: number[] = [];
             const cIdx: number[] = [];
-            const rowColors: Array<[number, number, number, number]> = [];
-            for (let k = 0; k < range.count; k++) {
-                const corner = range.start + k;
+            const rowColors: Array<[number, number, number, number]> | undefined = hasColorOutput ? [] : undefined;
+            for (let k = 0; k < count; k++) {
+                const corner = start + k;
                 const pIdx = indices[corner];
                 vIdx.push(pIdx);
                 if (uvSelection) {
@@ -4066,13 +4058,13 @@ class SceneBuilder {
                         alpha = Array.isArray(rawOpacity) ? normalizeNumber(rawOpacity[0], `${context}.displayOpacity`) : normalizeNumber(rawOpacity, `${context}.displayOpacity`);
                     }
                     cIdx.push(builder.addColor(color[0], color[1], color[2], alpha));
-                    rowColors.push([color[0], color[1], color[2], alpha]);
+                    rowColors!.push([color[0], color[1], color[2], alpha]);
                 } else if (opacitySelection) {
                     const oIdx = primvarElementIndex(opacitySelection, pIdx, faceIndex, corner, pointCount, counts.length, cornerCount, `${context}.displayOpacity`);
                     const rawOpacity = readSub(opacitySelection.values, oIdx, `${context}.displayOpacity`);
                     const alpha = Array.isArray(rawOpacity) ? normalizeNumber(rawOpacity[0], `${context}.displayOpacity`) : normalizeNumber(rawOpacity, `${context}.displayOpacity`);
                     cIdx.push(builder.addColor(1, 1, 1, alpha));
-                    rowColors.push([1, 1, 1, alpha]);
+                    rowColors!.push([1, 1, 1, alpha]);
                 }
             }
             if (leftHanded) {
@@ -4080,33 +4072,55 @@ class SceneBuilder {
                 uvIdx.reverse();
                 nIdx.reverse();
                 cIdx.reverse();
-                rowColors.reverse();
+                rowColors?.reverse();
             }
-            pointIndicesPerFace.push(vIdx);
-            uvIndicesPerFace.push(uvIdx);
-            normalIndicesPerFace.push(nIdx);
-            colorIndicesPerFace.push(cIdx);
-            faceColorRows.push(rowColors);
+            if (canStream) {
+                if (!normalSelection) {
+                    // canStream 已排除 useGeneratedNormals，此时每个面都需要生成法线；
+                    // 直接填入当前面的索引槽，不再创建长度为 count 的新数组。
+                    const n = newellNormal(vIdx, points);
+                    const normalIndex = builder.addNormal(n[0], n[1], n[2]);
+                    for (let k = 0; k < vIdx.length; k++) nIdx.push(normalIndex);
+                }
+                if (rowColors) faceColorRows.push(rowColors);
+                const options = {
+                    uvs: uvSelection ? uvIdx : undefined,
+                    normals: nIdx,
+                    colors: colorSelection || opacitySelection ? cIdx : undefined
+                };
+                if (count === 3) {
+                    builder.addTriangle(vIdx[0], vIdx[1], vIdx[2], options);
+                } else {
+                    builder.addFace(vIdx, options);
+                }
+            } else {
+                pointIndicesPerFace!.push(vIdx);
+                uvIndicesPerFace!.push(uvIdx);
+                normalIndicesPerFace!.push(nIdx);
+                colorIndicesPerFace!.push(cIdx);
+                if (rowColors) faceColorRows.push(rowColors);
+            }
         }
 
-        if (!hasAnyNormal) {
-            normalGenerated = true;
-            for (let faceIndex = 0; faceIndex < pointIndicesPerFace.length; faceIndex++) {
-                const vIdx = pointIndicesPerFace[faceIndex];
-                const n = newellNormal(vIdx, points);
-                const normalIndex = builder.addNormal(n[0], n[1], n[2]);
-                normalIndicesPerFace[faceIndex] = new Array(vIdx.length).fill(normalIndex);
+        if (!canStream) {
+            if (!hasAnyNormal) {
+                for (let faceIndex = 0; faceIndex < pointIndicesPerFace!.length; faceIndex++) {
+                    const vIdx = pointIndicesPerFace![faceIndex];
+                    const n = newellNormal(vIdx, points);
+                    const normalIndex = builder.addNormal(n[0], n[1], n[2]);
+                    normalIndicesPerFace![faceIndex] = new Array(vIdx.length).fill(normalIndex);
+                }
+                hasAnyNormal = true;
             }
-            hasAnyNormal = true;
-        }
 
-        for (let faceIndex = 0; faceIndex < pointIndicesPerFace.length; faceIndex++) {
-            const vIdx = pointIndicesPerFace[faceIndex];
-            builder.addFace(vIdx, {
-                uvs: uvSelection || useGeneratedUV ? uvIndicesPerFace[faceIndex] : undefined,
-                normals: normalIndicesPerFace[faceIndex],
-                colors: colorSelection || opacitySelection ? colorIndicesPerFace[faceIndex] : undefined
-            });
+            for (let faceIndex = 0; faceIndex < pointIndicesPerFace!.length; faceIndex++) {
+                const vIdx = pointIndicesPerFace![faceIndex];
+                builder.addFace(vIdx, {
+                    uvs: uvSelection || useGeneratedUV ? uvIndicesPerFace![faceIndex] : undefined,
+                    normals: normalIndicesPerFace![faceIndex],
+                    colors: colorSelection || opacitySelection ? colorIndicesPerFace![faceIndex] : undefined
+                });
+            }
         }
         let mesh = builder.build(prim.name, GeometryType.Mesh);
         const bound = this.resolveMaterial(prim);

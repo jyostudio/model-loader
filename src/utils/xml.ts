@@ -25,6 +25,13 @@ export interface XmlElement {
     content?: Array<string | XmlElement>;
 }
 
+/**
+ * 由本解析器创建、且所有属性名都不带命名空间前缀的元素。
+ * 按本地名查找属性时，若精确名不存在且元素在本集合中，可立即确定不存在带前缀的别名。
+ * 手工构造或带前缀属性的元素不在集合中，仍走原有完整回退路径。
+ */
+const noPrefixedAttributes = new WeakSet<XmlElement>();
+
 /** XML 解析错误，携带位置信息。 */
 export class XmlParseError extends Error {
     /** 出错位置在源文本中的字符偏移。 */
@@ -82,21 +89,33 @@ export function decodeXmlEntities(text: string): string {
 }
 
 /**
- * 判断字符是否可作为 XML 名称的首字符。
- * @param ch 单个字符。
+ * 判断字符码位是否可作为 XML 名称的首字符（ASCII 快速路径，非 ASCII 沿用原有宽松规则）。
+ * @param code UTF-16 码元。
  * @returns 是否为合法的名称起始字符。
  */
-function isNameStart(ch: string): boolean {
-    return !!ch && (/[A-Za-z_:]/.test(ch) || ch.charCodeAt(0) > 0x7f);
+function isNameStartCode(code: number): boolean {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 58 || code > 0x7f;
 }
 
 /**
- * 判断字符是否可作为 XML 名称的后续字符。
- * @param ch 单个字符。
+ * 判断字符码位是否可作为 XML 名称的后续字符。
+ * @param code UTF-16 码元。
  * @returns 是否为合法的名称字符。
  */
-function isNameChar(ch: string): boolean {
-    return !!ch && (/[A-Za-z0-9_.:-]/.test(ch) || ch.charCodeAt(0) > 0x7f);
+function isNameCharCode(code: number): boolean {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+        (code >= 48 && code <= 57) || code === 95 || code === 45 || code === 46 || code === 58 || code > 0x7f;
+}
+
+/**
+ * 判断字符码位是否为 XML 标签间空白；ASCII 快速判断，非 ASCII 回退到 `\s` 以保持原语义。
+ * @param code UTF-16 码元。
+ * @returns 是否为空白字符。
+ */
+function isWhitespaceCode(code: number): boolean {
+    if (code === 32 || (code >= 9 && code <= 13)) return true;
+    if (code < 128) return false;
+    return /\s/.test(String.fromCharCode(code));
 }
 
 /**
@@ -113,7 +132,12 @@ export function parseXmlBytes(bytes: Uint8Array): XmlElement {
  * @param source XML 源文本。
  * @returns 解析得到的根元素。
  */
-export function parseXml(source: string): XmlElement {
+export function parseXml(source: string): XmlElement;
+/**
+ * 实现签名额外接收仅供 3MF 内部使用的 `compact`；公开重载只保留一个参数。
+ * compact 模式不保存 text/content，但仍解码校验实体并执行根外文本检查。
+ */
+export function parseXml(source: string, compact = false): XmlElement {
     // 去掉 UTF-8 BOM 字符
     if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
     const len = source.length;
@@ -151,6 +175,11 @@ export function parseXml(source: string): XmlElement {
             }
             if (stack.length > 0) {
                 const parent = stack[stack.length - 1];
+                if (compact) {
+                    // 3MF 根 <metadata> 的文本是模型名称等输出元数据，必须保留；其余结构空白不保存。
+                    if (parent.localName === "metadata") parent.text += value;
+                    return;
+                }
                 if (parent.content !== undefined) parent.content.push(value);
                 else if (parent.children.length > 0 && value.length > 0) parent.content = [...parent.children, value];
                 parent.text += value;
@@ -238,11 +267,11 @@ export function parseXml(source: string): XmlElement {
         if (source.charCodeAt(pos + 1) === 47) { // '/'
             const start = pos;
             pos += 2;
-            while (pos < len && /\s/.test(source[pos])) pos++;
+            while (pos < len && isWhitespaceCode(source.charCodeAt(pos))) pos++;
             const nameStart = pos;
-            while (pos < len && isNameChar(source[pos])) pos++;
+            while (pos < len && isNameCharCode(source.charCodeAt(pos))) pos++;
             const closeName = source.slice(nameStart, pos);
-            while (pos < len && /\s/.test(source[pos])) pos++;
+            while (pos < len && isWhitespaceCode(source.charCodeAt(pos))) pos++;
             if (source.charCodeAt(pos) !== 62) error(`结束标签 </${closeName}> 格式错误。`, start);
             pos++;
             const open = stack.pop();
@@ -254,33 +283,35 @@ export function parseXml(source: string): XmlElement {
         // 开始标签或自闭合标签
         const tagStart = pos;
         pos++;
-        if (!isNameStart(source[pos])) error("标签名非法。", pos);
+        if (!isNameStartCode(source.charCodeAt(pos))) error("标签名非法。", pos);
         const nameStart = pos;
-        while (pos < len && isNameChar(source[pos])) pos++;
+        while (pos < len && isNameCharCode(source.charCodeAt(pos))) pos++;
         const tagName = source.slice(nameStart, pos);
         const attributes: Record<string, string> = Object.create(null) as Record<string, string>;
-        const seenAttributes = new Set<string>();
+        let hasPrefixedAttribute = false;
         let selfClosing = false;
         while (pos < len) {
             // 跳过空白
             const beforeSpace = pos;
-            while (pos < len && /\s/.test(source[pos])) pos++;
+            while (pos < len && isWhitespaceCode(source.charCodeAt(pos))) pos++;
             if (pos >= len) error(`标签 <${tagName}> 未闭合。`, tagStart);
-            if (source[pos] === ">") { pos++; break; }
-            if (source[pos] === "/" && source[pos + 1] === ">") { selfClosing = true; pos += 2; break; }
+            const code = source.charCodeAt(pos);
+            if (code === 62) { pos++; break; }
+            if (code === 47 && source.charCodeAt(pos + 1) === 62) { selfClosing = true; pos += 2; break; }
             if (pos === beforeSpace) error(`标签 <${tagName}> 的属性之间缺少空白。`, pos);
-            if (!isNameStart(source[pos])) error(`标签 <${tagName}> 的属性名非法。`, pos);
+            if (!isNameStartCode(code)) error(`标签 <${tagName}> 的属性名非法。`, pos);
             const attrNameStart = pos;
-            while (pos < len && isNameChar(source[pos])) pos++;
+            while (pos < len && isNameCharCode(source.charCodeAt(pos))) pos++;
             const attrName = source.slice(attrNameStart, pos);
-            if (seenAttributes.has(attrName)) error(`标签 <${tagName}> 的属性 ${attrName} 重复。`, attrNameStart);
-            seenAttributes.add(attrName);
-            while (pos < len && /\s/.test(source[pos])) pos++;
-            if (source[pos] !== "=") error(`属性 ${attrName} 缺少 '='。`, pos);
+            if (!hasPrefixedAttribute && attrName.includes(":")) hasPrefixedAttribute = true;
+            if (attrName in attributes) error(`标签 <${tagName}> 的属性 ${attrName} 重复。`, attrNameStart);
+            while (pos < len && isWhitespaceCode(source.charCodeAt(pos))) pos++;
+            if (source.charCodeAt(pos) !== 61) error(`属性 ${attrName} 缺少 '='。`, pos);
             pos++;
-            while (pos < len && /\s/.test(source[pos])) pos++;
-            const quote = source[pos];
-            if (quote !== "\"" && quote !== "'") error(`属性 ${attrName} 的值必须加引号。`, pos);
+            while (pos < len && isWhitespaceCode(source.charCodeAt(pos))) pos++;
+            const quoteCode = source.charCodeAt(pos);
+            if (quoteCode !== 34 && quoteCode !== 39) error(`属性 ${attrName} 的值必须加引号。`, pos);
+            const quote = quoteCode === 34 ? "\"" : "'";
             pos++;
             const valueStart = pos;
             const valueEnd = source.indexOf(quote, valueStart);
@@ -306,12 +337,15 @@ export function parseXml(source: string): XmlElement {
             text: ""
         };
         if (colon > 0) element.prefix = tagName.slice(0, colon);
+        if (!hasPrefixedAttribute) noPrefixedAttributes.add(element);
 
         if (stack.length > 0) {
             const parent = stack[stack.length - 1];
             parent.children.push(element);
-            if (parent.content !== undefined) parent.content.push(element);
-            else if (parent.text.length > 0) parent.content = [parent.text, element];
+            if (!compact) {
+                if (parent.content !== undefined) parent.content.push(element);
+                else if (parent.text.length > 0) parent.content = [parent.text, element];
+            }
         } else {
             if (root) error("XML 文档包含多个根元素。", tagStart);
             root = element;
@@ -335,6 +369,8 @@ export function parseXml(source: string): XmlElement {
  */
 export function getXmlText(element: XmlElement, deep = true): string {
     if (!deep) return element.text.trim();
+    // 叶子元素（无子元素且无混排内容）的 text 已经是完整文本，无需建栈再拼接。
+    if (element.children.length === 0 && element.content === undefined) return element.text.trim();
     let result = "";
     const stack: Array<string | XmlElement> = [];
     const pushElement =
@@ -425,9 +461,13 @@ export function getXmlAttribute(element: XmlElement | undefined | null, name: st
 export function getXmlAttributeByLocalName(element: XmlElement | undefined | null, localName: string): string | undefined {
     if (!element) return undefined;
     if (Object.prototype.hasOwnProperty.call(element.attributes, localName)) return element.attributes[localName];
-    for (const key of Object.keys(element.attributes)) {
+    if (noPrefixedAttributes.has(element)) return undefined;
+    const suffixLength = localName.length;
+    for (const key in element.attributes) {
         const colon = key.indexOf(":");
-        if ((colon >= 0 ? key.slice(colon + 1) : key) === localName) return element.attributes[key];
+        if (colon >= 0 && key.length === colon + 1 + suffixLength && key.startsWith(localName, colon + 1)) {
+            return element.attributes[key];
+        }
     }
     return undefined;
 }

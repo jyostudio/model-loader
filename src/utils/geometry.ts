@@ -3,6 +3,7 @@
  */
 import { GeometryType, type Face, type Mesh, type Model } from "../core/model.js";
 import { determinantMat4, normalMatrix3Mat4 } from "./transform.js";
+import { FloatTupleCache } from "./float-tuple-cache.js";
 
 /** 共享的空索引数组（只读语义，减少数十万面的重复空 TypedArray 分配）。 */
 const EMPTY_UINT32 = new Uint32Array(0);
@@ -74,29 +75,15 @@ export interface AddFaceOptions {
 }
 
 /**
- * 将数值规范化为 Float32 精确值对应的去重键（-0 归一为 "0"）。
- * @param value 原始数值。
- * @returns 规范化后的去重键字符串。
+ * 复制已通过索引校验的数值列表为最终 `Uint32Array`，避免 build 时再次分配/转换。
+ * @param values 索引列表（调用方已校验其中每项为合法整数）。
+ * @returns 新的 Uint32Array。
  */
-function canonicalFloatKey(value: number): string {
-    const f = Math.fround(value);
-    if (f === 0) return "0";
-    return String(f);
-}
-
-/**
- * 将前 count 个分量转为折叠后的浮点元组键。
- * @param values 分量数组。
- * @param count 参与编码的分量数量。
- * @returns 逗号分隔的元组键。
- */
-function tupleKey(values: ArrayLike<number>, count: number): string {
-    let key = "";
-    for (let i = 0; i < count; i++) {
-        if (i > 0) key += ",";
-        key += canonicalFloatKey(values[i]);
-    }
-    return key;
+function copyIndexList(values: ArrayLike<number>): Uint32Array {
+    const length = values.length;
+    const out = new Uint32Array(length);
+    for (let i = 0; i < length; i++) out[i] = values[i];
+    return out;
 }
 
 /**
@@ -131,16 +118,18 @@ export class MeshBuilder {
     private hasUvW = false;
     /** 是否出现过显式 Alpha 颜色。 */
     private hasColorAlpha = false;
-    /** 顶点位置去重缓存（去重键 → 顶点索引）；未启用时为空。 */
-    private readonly positionCache?: Map<string, number>;
-    /** 法线去重缓存（去重键 → 法线索引）；未启用时为空。 */
-    private readonly normalCache?: Map<string, number>;
-    /** UV 去重缓存（去重键 → UV 索引）；未启用时为空。 */
-    private readonly uvCache?: Map<string, number>;
-    /** 颜色去重缓存（去重键 → 颜色索引）；未启用时为空。 */
-    private readonly colorCache?: Map<string, number>;
-    /** 切线去重缓存（去重键 → 切线索引）；未启用时为空。 */
-    private readonly tangentCache?: Map<string, number>;
+    /** 是否已经执行过 build；重复 build 时对已有 Uint32Array 做独立复制，避免输出共享同一数组。 */
+    private materialized = false;
+    /** 顶点位置去重缓存（规范化 Float32 位键 → 顶点索引）；未启用时为空。 */
+    private readonly positionCache?: FloatTupleCache;
+    /** 法线去重缓存（规范化 Float32 位键 → 法线索引）；未启用时为空。 */
+    private readonly normalCache?: FloatTupleCache;
+    /** UV 去重缓存（规范化 Float32 位键 → UV 索引）；未启用时为空。 */
+    private readonly uvCache?: FloatTupleCache;
+    /** 颜色去重缓存（规范化 Float32 位键 → 颜色索引）；未启用时为空。 */
+    private readonly colorCache?: FloatTupleCache;
+    /** 切线去重缓存（规范化 Float32 位键 → 切线索引）；未启用时为空。 */
+    private readonly tangentCache?: FloatTupleCache;
 
     /**
      * 创建网格构建器，可分别对各类属性启用按 Float32 精确值的去重。
@@ -158,11 +147,11 @@ export class MeshBuilder {
         /** 是否对切线去重。 */
         dedupeTangents?: boolean;
     } = {}) {
-        if (options.dedupePositions) this.positionCache = new Map();
-        if (options.dedupeNormals) this.normalCache = new Map();
-        if (options.dedupeUVs) this.uvCache = new Map();
-        if (options.dedupeColors) this.colorCache = new Map();
-        if (options.dedupeTangents) this.tangentCache = new Map();
+        if (options.dedupePositions) this.positionCache = new FloatTupleCache(4);
+        if (options.dedupeNormals) this.normalCache = new FloatTupleCache(3);
+        if (options.dedupeUVs) this.uvCache = new FloatTupleCache(3);
+        if (options.dedupeColors) this.colorCache = new FloatTupleCache(4);
+        if (options.dedupeTangents) this.tangentCache = new FloatTupleCache(4);
     }
 
     /**
@@ -221,14 +210,12 @@ export class MeshBuilder {
      */
     public addVertexUnique(x: number, y: number, z: number, w = 1): number {
         const cache = this.positionCache;
-        const key = `${canonicalFloatKey(x)},${canonicalFloatKey(y)},${canonicalFloatKey(z)},${canonicalFloatKey(w)}`;
-        if (cache) {
-            const existing = cache.get(key);
-            if (existing !== undefined) return existing;
-        }
         const index = this.vertexData.length / 4;
+        if (cache) {
+            const existing = cache.getOrAdd4(x, y, z, w, index);
+            if (existing !== index) return existing;
+        }
         this.vertexData.push(x, y, z, w);
-        if (cache) cache.set(key, index);
         return index;
     }
 
@@ -240,16 +227,13 @@ export class MeshBuilder {
      * @returns 新建或复用缓存的法线索引。
      */
     public addNormal(x: number, y: number, z: number): number {
+        const index = this.normalData.length / 3;
         if (this.normalCache) {
-            const key = `${canonicalFloatKey(x)},${canonicalFloatKey(y)},${canonicalFloatKey(z)}`;
-            const existing = this.normalCache.get(key);
-            if (existing !== undefined) return existing;
-            const index = this.normalData.length / 3;
+            const existing = this.normalCache.getOrAdd3(x, y, z, index);
+            if (existing !== index) return existing;
             this.normalData.push(x, y, z);
-            this.normalCache.set(key, index);
             return index;
         }
-        const index = this.normalData.length / 3;
         this.normalData.push(x, y, z);
         return index;
     }
@@ -262,14 +246,12 @@ export class MeshBuilder {
      * @returns 该 UV 的索引。
      */
     public addUV(u: number, v: number, w?: number): number {
-        let key = "";
-        if (this.uvCache) {
-            // w 也是 UV 的语义分量（OBJ vt u v w）；不同 w 不能复用同一索引。
-            key = `${canonicalFloatKey(u)},${canonicalFloatKey(v)},${w === undefined ? "" : canonicalFloatKey(w)}`;
-            const existing = this.uvCache.get(key);
-            if (existing !== undefined) return existing;
-        }
         const index = this.uvData.length / 2;
+        if (this.uvCache) {
+            // w 也是 UV 的语义分量（OBJ vt u v w）；不同 w（含 undefined）不能复用同一索引。
+            const existing = this.uvCache.getOrAddOptional3(u, v, w, index);
+            if (existing !== index) return existing;
+        }
         this.uvData.push(u, v);
         if (w !== undefined) {
             if (!this.hasUvW) {
@@ -280,7 +262,6 @@ export class MeshBuilder {
         } else if (this.hasUvW) {
             this.uvWData[index] = 0;
         }
-        if (this.uvCache) this.uvCache.set(key, index);
         return index;
     }
 
@@ -311,16 +292,15 @@ export class MeshBuilder {
                 }
             };
         if (this.colorCache) {
-            const key = `${canonicalFloatKey(r)},${canonicalFloatKey(g)},${canonicalFloatKey(b)},${a === undefined ? "" : canonicalFloatKey(a)}`;
-            const existing = this.colorCache.get(key);
-            if (existing !== undefined) {
+            const candidateIndex = this.colorData.length / 3;
+            const existing = this.colorCache.getOrAddOptional4(r, g, b, a, candidateIndex);
+            if (existing !== candidateIndex) {
                 assignAlpha(existing, a);
                 return existing;
             }
-            const index = this.colorData.length / 3;
+            const index = candidateIndex;
             this.colorData.push(r, g, b);
             assignAlpha(index, a);
-            this.colorCache.set(key, index);
             return index;
         }
         const index = this.colorData.length / 3;
@@ -338,16 +318,13 @@ export class MeshBuilder {
      * @returns 新建或复用缓存的切线索引。
      */
     public addTangent(x: number, y: number, z: number, w = 1): number {
+        const index = this.tangentData.length / 4;
         if (this.tangentCache) {
-            const key = `${canonicalFloatKey(x)},${canonicalFloatKey(y)},${canonicalFloatKey(z)},${canonicalFloatKey(w)}`;
-            const existing = this.tangentCache.get(key);
-            if (existing !== undefined) return existing;
-            const index = this.tangentData.length / 4;
+            const existing = this.tangentCache.getOrAdd4(x, y, z, w, index);
+            if (existing !== index) return existing;
             this.tangentData.push(x, y, z, w);
-            this.tangentCache.set(key, index);
             return index;
         }
-        const index = this.tangentData.length / 4;
         this.tangentData.push(x, y, z, w);
         return index;
     }
@@ -376,31 +353,31 @@ export class MeshBuilder {
     public addFace(vertexIndices: ArrayLike<number>, options: AddFaceOptions = {}): void {
         if (vertexIndices.length < 3) throw new RangeError("面至少需要 3 个顶点索引。");
         this.validateIndexList(vertexIndices, this.vertexCount, "顶点");
-        const face: any = { ...(options.extra ?? {}) };
-        face.vertexIndices = Array.from(vertexIndices, Number);
+        const face: any = options.extra ? { ...options.extra } : {};
+        face.vertexIndices = copyIndexList(vertexIndices);
         if (options.uvs && options.uvs.length > 0) {
             if (options.uvs.length !== vertexIndices.length) throw new RangeError("UV 索引数量必须与面顶点数一致。");
             this.validateIndexList(options.uvs, this.uvCount, "UV");
-            face.textureIndices = Array.from(options.uvs, Number);
+            face.textureIndices = copyIndexList(options.uvs);
         } else {
             face.textureIndices = [];
         }
         if (options.normals && options.normals.length > 0) {
             if (options.normals.length !== vertexIndices.length) throw new RangeError("法线索引数量必须与面顶点数一致。");
             this.validateIndexList(options.normals, this.normalCount, "法线");
-            face.normalIndices = Array.from(options.normals, Number);
+            face.normalIndices = copyIndexList(options.normals);
         } else {
             face.normalIndices = [];
         }
         if (options.colors && options.colors.length > 0) {
             if (options.colors.length !== vertexIndices.length) throw new RangeError("颜色索引数量必须与面顶点数一致。");
             this.validateIndexList(options.colors, this.colorCount, "颜色");
-            face.colorIndices = Array.from(options.colors, Number);
+            face.colorIndices = copyIndexList(options.colors);
         }
         if (options.tangents && options.tangents.length > 0) {
             if (options.tangents.length !== vertexIndices.length) throw new RangeError("切线索引数量必须与面顶点数一致。");
             this.validateIndexList(options.tangents, this.tangentCount, "切线");
-            face.tangentIndices = Array.from(options.tangents, Number);
+            face.tangentIndices = copyIndexList(options.tangents);
         } else {
             face.tangentIndices = [];
         }
@@ -421,7 +398,56 @@ export class MeshBuilder {
      * @param options 可选的 UV/法线/颜色/切线索引以及材质、分组等面属性。
      */
     public addTriangle(a: number, b: number, c: number, options?: AddFaceOptions): void {
-        this.addFace([a, b, c], options);
+        const vertexCount = this.vertexCount;
+        if (!Number.isInteger(a) || a < 0 || a >= vertexCount) {
+            throw new RangeError(`顶点 索引越界: [0] = ${a}（可用数量 ${vertexCount}）。`);
+        }
+        if (!Number.isInteger(b) || b < 0 || b >= vertexCount) {
+            throw new RangeError(`顶点 索引越界: [1] = ${b}（可用数量 ${vertexCount}）。`);
+        }
+        if (!Number.isInteger(c) || c < 0 || c >= vertexCount) {
+            throw new RangeError(`顶点 索引越界: [2] = ${c}（可用数量 ${vertexCount}）。`);
+        }
+        const opts = options ?? {};
+        const face: any = opts.extra ? { ...opts.extra } : {};
+        const vertexIndices = new Uint32Array(3);
+        vertexIndices[0] = a;
+        vertexIndices[1] = b;
+        vertexIndices[2] = c;
+        face.vertexIndices = vertexIndices;
+        if (opts.uvs && opts.uvs.length > 0) {
+            if (opts.uvs.length !== 3) throw new RangeError("UV 索引数量必须与面顶点数一致。");
+            this.validateIndexList(opts.uvs, this.uvCount, "UV");
+            face.textureIndices = copyIndexList(opts.uvs);
+        } else {
+            face.textureIndices = [];
+        }
+        if (opts.normals && opts.normals.length > 0) {
+            if (opts.normals.length !== 3) throw new RangeError("法线索引数量必须与面顶点数一致。");
+            this.validateIndexList(opts.normals, this.normalCount, "法线");
+            face.normalIndices = copyIndexList(opts.normals);
+        } else {
+            face.normalIndices = [];
+        }
+        if (opts.colors && opts.colors.length > 0) {
+            if (opts.colors.length !== 3) throw new RangeError("颜色索引数量必须与面顶点数一致。");
+            this.validateIndexList(opts.colors, this.colorCount, "颜色");
+            face.colorIndices = copyIndexList(opts.colors);
+        }
+        if (opts.tangents && opts.tangents.length > 0) {
+            if (opts.tangents.length !== 3) throw new RangeError("切线索引数量必须与面顶点数一致。");
+            this.validateIndexList(opts.tangents, this.tangentCount, "切线");
+            face.tangentIndices = copyIndexList(opts.tangents);
+        } else {
+            face.tangentIndices = [];
+        }
+        if (opts.material !== undefined) face.material = opts.material;
+        if (opts.group !== undefined) face.group = opts.group;
+        if (opts.smoothingGroup !== undefined) face.smoothingGroup = opts.smoothingGroup;
+        if (opts.mergingGroup !== undefined) face.mergingGroup = opts.mergingGroup;
+        if (opts.lod !== undefined) face.lod = opts.lod;
+        if (opts.map !== undefined) face.map = opts.map;
+        this.faces.push(face as Face);
     }
 
     /**
@@ -451,6 +477,7 @@ export class MeshBuilder {
      * @returns 构建完成的网格对象。
      */
     public build(name = "Mesh", type: GeometryType = GeometryType.Mesh): Mesh {
+        const reuseStoredArrays = !this.materialized;
         const u32 =
             /**
              * 将索引数组转换为紧凑的 Uint32Array，空值复用共享空数组。
@@ -459,7 +486,13 @@ export class MeshBuilder {
              */
             (values: ArrayLike<number> | undefined | null): Uint32Array => {
                 if (!values || values.length === 0) return EMPTY_UINT32;
-                return values instanceof Uint32Array ? values : Uint32Array.from(values);
+                if (values instanceof Uint32Array) {
+                    if (reuseStoredArrays) return values;
+                    return values.slice();
+                }
+                const out = new Uint32Array(values.length);
+                for (let i = 0; i < out.length; i++) out[i] = values[i];
+                return out;
             };
         const mesh: Mesh = {
             type,
@@ -473,6 +506,18 @@ export class MeshBuilder {
                 result.tangentIndices = u32(face.tangentIndices);
                 if (face.colorIndices !== undefined) {
                     result.colorIndices = u32(face.colorIndices);
+                }
+                if (reuseStoredArrays) {
+                    // 第一次 build 返回的类型化数组由调用方持有；builder 内部保留独立副本，
+                    // 保持旧语义：之后修改输出或再次 build 不会互相影响。
+                    const stored = face as any;
+                    stored.vertexIndices = result.vertexIndices.length > 0 ? result.vertexIndices.slice() : EMPTY_UINT32;
+                    stored.textureIndices = result.textureIndices.length > 0 ? result.textureIndices.slice() : EMPTY_UINT32;
+                    stored.normalIndices = result.normalIndices.length > 0 ? result.normalIndices.slice() : EMPTY_UINT32;
+                    stored.tangentIndices = result.tangentIndices.length > 0 ? result.tangentIndices.slice() : EMPTY_UINT32;
+                    if (result.colorIndices !== undefined) {
+                        stored.colorIndices = result.colorIndices.length > 0 ? result.colorIndices.slice() : EMPTY_UINT32;
+                    }
                 }
                 return result as Face;
             }),
@@ -493,6 +538,7 @@ export class MeshBuilder {
             if (this.hasColorAlpha) mesh.colorAlphas = Float32Array.from(this.colorAlphaData);
         }
         if (this.tangentData.length > 0) mesh.tangents = Float32Array.from(this.tangentData);
+        this.materialized = true;
         return mesh;
     }
 }

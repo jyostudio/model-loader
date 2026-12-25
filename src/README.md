@@ -77,7 +77,8 @@ class XxxLoader {
 - `MeshBuilder` 去重分别考虑位置/法线/UV 的 `w`/颜色 alpha/切线 `w`；缺失图层为 `undefined`，空索引共享只读 `Uint32Array(0)`。`cloneMesh` 深拷贝可变数组与嵌套扩展数据，同时保留 `uvSets[0]` 别名及面内共享索引。
 - `createIndexedTriangleMesh` 会复制输入属性数组；当同一面的 vertex/texture/normal/tangent/color 使用相同全局索引时，这些 `Face.*Indices` 字段共享同一个 `Uint32Array`（只读约定），调用方不得原地修改其中一个字段；需要定向修改时请先复制该数组。`cloneMesh` 保持同样的面内共享关系并深拷贝曲线/曲面/蒙皮 joints/cache 数据与 `binormalIndices`。
 - `mesh.skin.joints` 是全局骨骼表，`mesh.skin.jointIndices` 指向全局骨骼索引（与 `skinningData.inverseBindPose` 下标一致）。同一 joint 节点在不同 skin 中使用不同 IBM 时，全局表分配独立槽位，不共享错误绑定矩阵。
-- 含精确插值信息的动画（glTF）提供 `AnimationClip.boneTracks` / `nodeTracks` 与 `MorphWeightTrack.channelData`；`AnimationSampler` 的 `sample` / `sampleNode` / `sampleAllNodes` / `sampleMorphWeight` 按 LINEAR/STEP/CUBICSPLINE 原样求值，并保留 `keyframes` 兼容既有消费者。
+- 含精确插值信息的动画（glTF/DAE/3DS）提供 `AnimationClip.boneTracks` / `nodeTracks` 与 `MorphWeightTrack.channelData`；`AnimationSampler` 的 `sample` / `sampleNode` / `sampleAllNodes` / `sampleMorphWeight` 按 LINEAR/STEP/CUBICSPLINE 原样求值。`keyframes` / `nodeKeyframes`、morph 权重与属性轨道的 `keyframes` 作为兼容字段保留，但首次读取时才惰性烘焙；仅用精确轨道采样不会触发旧式关键帧生成。
+- glTF `load()` 在 `createImageBitmap` + `OffscreenCanvas` + `Blob` 可用时走原生异步图像解码（PNG/JPEG/WebP/GIF/BMP），不兼容环境、KTX2/SVG、原生解码失败与同步 `parse()` 均回退同步 JS 解码；像素预算按文件头在原生解码前校验。
 
 ## 外部依赖与限制
 

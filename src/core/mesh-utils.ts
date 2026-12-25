@@ -84,6 +84,132 @@ function attrIndex(values: ArrayLike<number> | undefined, index: number, fallbac
 }
 
 /**
+ * 将顶点位置读取到扁平三元数组（避免在热循环中创建/修改 Vector 对象）。
+ * @param vertices 顶点存储（xyzw 交错 TypedArray 或含 x/y/z 的对象数组）。
+ * @param index 顶点索引。
+ * @param out 接收 x/y/z 的数组。
+ */
+function readVertexXYZ(vertices: VertexSource, index: number, out: Float64Array | number[]): void {
+    if (ArrayBuffer.isView(vertices) && !(vertices instanceof DataView)) {
+        const view = vertices as unknown as ArrayLike<number>;
+        const offset = index * 4;
+        out[0] = view[offset];
+        out[1] = view[offset + 1];
+        out[2] = view[offset + 2];
+        return;
+    }
+    const value = (vertices as ArrayLike<{ x: number; y: number; z: number }>)[index];
+    if (value) {
+        out[0] = value.x;
+        out[1] = value.y;
+        out[2] = value.z;
+    } else {
+        out[0] = out[1] = out[2] = 0;
+    }
+}
+
+/**
+ * 将法线读取到扁平三元数组；与 {@link readNormal} 的空值语义一致。
+ * @param normals 法线存储（xyz TypedArray 或对象数组）。
+ * @param index 法线索引。
+ * @param out 接收 x/y/z 的数组。
+ */
+function readNormalXYZ(normals: any, index: number, out: Float64Array | number[]): void {
+    if (ArrayBuffer.isView(normals) && !(normals instanceof DataView)) {
+        const view = normals as unknown as ArrayLike<number>;
+        const offset = index * 3;
+        out[0] = view[offset] ?? 0;
+        out[1] = view[offset + 1] ?? 0;
+        out[2] = view[offset + 2] ?? 0;
+        return;
+    }
+    const value = normals?.[index];
+    if (value) {
+        out[0] = value.x;
+        out[1] = value.y;
+        out[2] = value.z;
+    } else {
+        out[0] = out[1] = out[2] = 0;
+    }
+}
+
+/**
+ * 按 @jyostudio/math Vector3.normalizeSafe(…, epsilon=0) 的同一算法就地归一化三元向量：
+ * 先按最大绝对值缩放防止溢出，再使用 Math.hypot 求长度；零/非有限向量输出零。
+ * @param x X 分量。
+ * @param y Y 分量。
+ * @param z Z 分量。
+ * @param out 接收归一化结果的扁平三元数组。
+ */
+function normalizeXYZ(x: number, y: number, z: number, out: Float64Array | number[]): void {
+    const scale = Math.max(Math.abs(x), Math.abs(y), Math.abs(z));
+    if (!Number.isFinite(scale) || scale === 0) {
+        out[0] = out[1] = out[2] = 0;
+        return;
+    }
+    const ax = x / scale;
+    const ay = y / scale;
+    const az = z / scale;
+    const length = Math.hypot(ax, ay, az);
+    if (length > 0) {
+        out[0] = ax / length;
+        out[1] = ay / length;
+        out[2] = az / length;
+    } else {
+        out[0] = out[1] = out[2] = 0;
+    }
+}
+
+/**
+ * 由法线与切线累积向量生成最终 Four 分量切线（与旧 Vector3 实现同一运算顺序）。
+ * @param nx 法线 X 分量。
+ * @param ny 法线 Y 分量。
+ * @param nz 法线 Z 分量。
+ * @param t1x 第一切线累积 X 分量。
+ * @param t1y 第一切线累积 Y 分量。
+ * @param t1z 第一切线累积 Z 分量。
+ * @param t2x 第二切线累积 X 分量。
+ * @param t2y 第二切线累积 Y 分量。
+ * @param t2z 第二切线累积 Z 分量。
+ * @returns 与旧实现输出一致的 Vector4。
+ */
+function buildTangentVector(
+    nx: number, ny: number, nz: number,
+    t1x: number, t1y: number, t1z: number,
+    t2x: number, t2y: number, t2z: number,
+    plainOutput: boolean
+): any {
+    const dotNT = nx * t1x + ny * t1y + nz * t1z;
+    let tx = t1x - nx * dotNT;
+    let ty = t1y - ny * dotNT;
+    let tz = t1z - nz * dotNT;
+    const scale = Math.max(Math.abs(tx), Math.abs(ty), Math.abs(tz));
+    if (!Number.isFinite(scale) || scale === 0) {
+        tx = ty = tz = 0;
+    } else {
+        const ax = tx / scale;
+        const ay = ty / scale;
+        const az = tz / scale;
+        const len = Math.hypot(ax, ay, az);
+        if (len > 0) {
+            tx = ax / len;
+            ty = ay / len;
+            tz = az / len;
+        } else {
+            tx = ty = tz = 0;
+        }
+    }
+    if (Math.hypot(tx, ty, tz) <= 1e-12) {
+        return plainOutput ? { x: 1, y: 0, z: 0, w: 1 } : new Vector4(1, 0, 0, 1);
+    }
+    const cx = ny * t1z - nz * t1y;
+    const cy = nz * t1x - nx * t1z;
+    const cz = nx * t1y - ny * t1x;
+    const w = (cx * t2x + cy * t2y + cz * t2z) < 0 ? -1 : 1;
+    return plainOutput ? { x: tx, y: ty, z: tz, w } : new Vector4(tx, ty, tz, w);
+}
+
+/**
  * 将单个多边形面三角化，使用耳切法并保留材质、UV/法线/颜色/切线索引等元数据。
  * 支持凹四边形、凹多边形与任意朝向；退化面回退为扇形三角化。
  * @param face 原始面。
@@ -133,27 +259,35 @@ export function triangulateFace(face: Face, vertices: VertexSource): Face[] {
     };
 
     // 以 Newell 法线选择投影平面（与多边形绕向无关地选最大分量轴）。
-    const polyVerts: {
-        /** 投影前顶点的 X 坐标。 */
-        x: number;
-        /** 投影前顶点的 Y 坐标。 */
-        y: number;
-        /** 投影前顶点的 Z 坐标。 */
-        z: number
-    }[] = new Array(numVerts);
-    const temp = new Vector3(0, 0, 0);
+    // 使用扁平 Float64Array 与标量运算，避免为每个多边形创建 O(n) 个中间对象与 Vector 重载调用。
+    const polyVerts = new Float64Array(numVerts * 3);
+    const typedVertices = ArrayBuffer.isView(vertices) && !(vertices instanceof DataView);
     for (let i = 0; i < numVerts; i++) {
-        readVertex(vertices, indices[i], temp);
-        polyVerts[i] = { x: temp.x, y: temp.y, z: temp.z };
+        const vertexIndex = indices[i];
+        const out = i * 3;
+        if (typedVertices) {
+            const view = vertices as unknown as ArrayLike<number>;
+            const offset = vertexIndex * 4;
+            polyVerts[out] = view[offset];
+            polyVerts[out + 1] = view[offset + 1];
+            polyVerts[out + 2] = view[offset + 2];
+        } else {
+            const value = (vertices as ArrayLike<{ x: number; y: number; z: number }>)[vertexIndex];
+            if (value) {
+                polyVerts[out] = value.x;
+                polyVerts[out + 1] = value.y;
+                polyVerts[out + 2] = value.z;
+            }
+        }
     }
 
     let nx = 0, ny = 0, nz = 0;
     for (let i = 0; i < numVerts; i++) {
-        const v1 = polyVerts[i];
-        const v2 = polyVerts[(i + 1) % numVerts];
-        nx += (v1.y - v2.y) * (v1.z + v2.z);
-        ny += (v1.z - v2.z) * (v1.x + v2.x);
-        nz += (v1.x - v2.x) * (v1.y + v2.y);
+        const a = i * 3;
+        const b = ((i + 1) % numVerts) * 3;
+        nx += (polyVerts[a + 1] - polyVerts[b + 1]) * (polyVerts[a + 2] + polyVerts[b + 2]);
+        ny += (polyVerts[a + 2] - polyVerts[b + 2]) * (polyVerts[a] + polyVerts[b]);
+        nz += (polyVerts[a] - polyVerts[b]) * (polyVerts[a + 1] + polyVerts[b + 1]);
     }
 
     const absNx = Math.abs(nx), absNy = Math.abs(ny), absNz = Math.abs(nz);
@@ -168,26 +302,22 @@ export function triangulateFace(face: Face, vertices: VertexSource): Face[] {
     if (absNx >= absNy && absNx >= absNz) axis = 0;
     else if (absNy >= absNx && absNy >= absNz) axis = 1;
 
-    const verts2D: {
-        /** 投影到所选平面后的 X 坐标。 */
-        x: number;
-        /** 投影到所选平面后的 Y 坐标。 */
-        y: number
-    }[] = new Array(numVerts);
+    const verts2D = new Float64Array(numVerts * 2);
     for (let i = 0; i < numVerts; i++) {
-        const v = polyVerts[i];
-        if (axis === 0) verts2D[i] = { x: v.y, y: v.z };
-        else if (axis === 1) verts2D[i] = { x: v.z, y: v.x };
-        else verts2D[i] = { x: v.x, y: v.y };
+        const src = i * 3;
+        const dst = i * 2;
+        if (axis === 0) { verts2D[dst] = polyVerts[src + 1]; verts2D[dst + 1] = polyVerts[src + 2]; }
+        else if (axis === 1) { verts2D[dst] = polyVerts[src + 2]; verts2D[dst + 1] = polyVerts[src]; }
+        else { verts2D[dst] = polyVerts[src]; verts2D[dst + 1] = polyVerts[src + 1]; }
     }
 
     // 让 activeIndices 在当前投影平面中为逆时针（CCW）。
     let activeIndices = Array.from({ length: numVerts }, (_, i) => i);
     let signedArea2 = 0;
     for (let i = 0; i < numVerts; i++) {
-        const p = verts2D[activeIndices[i]];
-        const q = verts2D[activeIndices[(i + 1) % numVerts]];
-        signedArea2 += p.x * q.y - q.x * p.y;
+        const p = activeIndices[i] * 2;
+        const q = activeIndices[(i + 1) % numVerts] * 2;
+        signedArea2 += verts2D[p] * verts2D[q + 1] - verts2D[q] * verts2D[p + 1];
     }
     const reversed = signedArea2 < 0;
     if (reversed) activeIndices.reverse();
@@ -195,36 +325,17 @@ export function triangulateFace(face: Face, vertices: VertexSource): Face[] {
     const pointInTriangle =
         /**
          * 用重心坐标判断二维点是否位于三角形内或边界上。
-         * @param p 待判断的二维点。
-         * @param a 三角形的第一个顶点。
-         * @param b 三角形的第二个顶点。
-         * @param c 三角形的第三个顶点。
+         * @param pIdx 待判断点在 verts2D 中的顶点索引。
+         * @param aIdx 三角形第一个顶点的索引。
+         * @param bIdx 三角形第二个顶点的索引。
+         * @param cIdx 三角形第三个顶点的索引。
          * @returns 点位于三角形内（含容差边界）时返回 `true`。
          */
-    (p: {
-        /** 待判断点的 X 坐标。 */
-        x: number;
-        /** 待判断点的 Y 坐标。 */
-        y: number
-    }, a: {
-        /** 三角形的 X 坐标。 */
-        x: number;
-        /** 三角形的 Y 坐标。 */
-        y: number
-    }, b: {
-        /** 三角形的 X 坐标。 */
-        x: number;
-        /** 三角形的 Y 坐标。 */
-        y: number
-    }, c: {
-        /** 三角形的 X 坐标。 */
-        x: number;
-        /** 三角形的 Y 坐标。 */
-        y: number
-    }): boolean => {
-        const v0x = c.x - a.x, v0y = c.y - a.y;
-        const v1x = b.x - a.x, v1y = b.y - a.y;
-        const v2x = p.x - a.x, v2y = p.y - a.y;
+    (pIdx: number, aIdx: number, bIdx: number, cIdx: number): boolean => {
+        const po = pIdx * 2, ao = aIdx * 2, bo = bIdx * 2, co = cIdx * 2;
+        const v0x = verts2D[co] - verts2D[ao], v0y = verts2D[co + 1] - verts2D[ao + 1];
+        const v1x = verts2D[bo] - verts2D[ao], v1y = verts2D[bo + 1] - verts2D[ao + 1];
+        const v2x = verts2D[po] - verts2D[ao], v2y = verts2D[po + 1] - verts2D[ao + 1];
         const dot00 = v0x * v0x + v0y * v0y;
         const dot01 = v0x * v1x + v0y * v1y;
         const dot02 = v0x * v2x + v0y * v2y;
@@ -253,7 +364,7 @@ export function triangulateFace(face: Face, vertices: VertexSource): Face[] {
 
     // 计算尺度相关的 epsilon，避免极大/极小坐标下判定失真。
     let scale = 0;
-    for (const p of verts2D) scale = Math.max(scale, Math.abs(p.x), Math.abs(p.y));
+    for (let i = 0; i < verts2D.length; i++) scale = Math.max(scale, Math.abs(verts2D[i]));
     const eps = Math.max(1e-12, scale * scale * 1e-12);
 
     let guard = numVerts * numVerts + 8;
@@ -264,21 +375,22 @@ export function triangulateFace(face: Face, vertices: VertexSource): Face[] {
             const iPrev = (i - 1 + len) % len;
             const iNext = (i + 1) % len;
             const aIdx = activeIndices[iPrev], bIdx = activeIndices[i], cIdx = activeIndices[iNext];
-            const a = verts2D[aIdx], b = verts2D[bIdx], c = verts2D[cIdx];
-            const cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+            const ao = aIdx * 2, bo = bIdx * 2, co = cIdx * 2;
+            const cross = (verts2D[bo] - verts2D[ao]) * (verts2D[co + 1] - verts2D[ao + 1]) -
+                (verts2D[bo + 1] - verts2D[ao + 1]) * (verts2D[co] - verts2D[ao]);
             if (cross <= eps) continue; // 凹角/共线
 
             // 若三角形内出现重复点（桥接/退化），跳过该耳。
             let contains = false;
             for (let k = 0; k < len; k++) {
                 if (k === i || k === iPrev || k === iNext) continue;
-                const p = verts2D[activeIndices[k]];
-                if ((Math.abs(p.x - a.x) < 1e-12 && Math.abs(p.y - a.y) < 1e-12) ||
-                    (Math.abs(p.x - b.x) < 1e-12 && Math.abs(p.y - b.y) < 1e-12) ||
-                    (Math.abs(p.x - c.x) < 1e-12 && Math.abs(p.y - c.y) < 1e-12)) {
+                const po = activeIndices[k] * 2;
+                if ((Math.abs(verts2D[po] - verts2D[ao]) < 1e-12 && Math.abs(verts2D[po + 1] - verts2D[ao + 1]) < 1e-12) ||
+                    (Math.abs(verts2D[po] - verts2D[bo]) < 1e-12 && Math.abs(verts2D[po + 1] - verts2D[bo + 1]) < 1e-12) ||
+                    (Math.abs(verts2D[po] - verts2D[co]) < 1e-12 && Math.abs(verts2D[po + 1] - verts2D[co + 1]) < 1e-12)) {
                     continue;
                 }
-                if (pointInTriangle(p, a, b, c)) {
+                if (pointInTriangle(activeIndices[k], aIdx, bIdx, cIdx)) {
                     contains = true;
                     break;
                 }
@@ -294,10 +406,12 @@ export function triangulateFace(face: Face, vertices: VertexSource): Face[] {
             for (let i = 0; i < len; i++) {
                 const iPrev = (i - 1 + len) % len;
                 const iNext = (i + 1) % len;
-                const a = verts2D[activeIndices[iPrev]];
-                const b = verts2D[activeIndices[i]];
-                const c = verts2D[activeIndices[iNext]];
-                const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+                const ao = activeIndices[iPrev] * 2;
+                const bo = activeIndices[i] * 2;
+                const co = activeIndices[iNext] * 2;
+                // 保持原有兜底判定公式（注意其使用 c-b 而非 c-a）；这是既有退化多边形兼容行为。
+                const cross = (verts2D[bo] - verts2D[ao]) * (verts2D[co + 1] - verts2D[bo + 1]) -
+                    (verts2D[bo + 1] - verts2D[ao + 1]) * (verts2D[co] - verts2D[bo]);
                 if (cross > 0) { earIndex = i; break; }
             }
         }
@@ -344,6 +458,15 @@ export class MeshUtils {
      * @param mesh 网格对象。
      */
     public static triangulate(mesh: any): void {
+        // 全部已是三角面时无需生成新数组；保留原 faces 数组引用与原 face 对象。
+        let needsTriangulation = false;
+        for (const face of mesh.faces) {
+            if (face.vertexIndices.length > 3) {
+                needsTriangulation = true;
+                break;
+            }
+        }
+        if (!needsTriangulation) return;
         const newFaces: Face[] = [];
         for (const face of mesh.faces) {
             if (face.vertexIndices.length <= 3) {
@@ -358,81 +481,133 @@ export class MeshUtils {
     /**
      * 计算网格的法线（缺失法线索引的面）。支持 Vector 数组与 xyzw TypedArray 顶点。
      * @param mesh 网格对象。
+     * @param plainOutput 是否以普通 `{x,y,z}` 对象写出（加载器内部用于直接转换 TypedArray；默认输出 Vector3）。
      */
-    public static calculateNormals(mesh: any): void {
+    public static calculateNormals(mesh: any, plainOutput = false): void {
         if (!mesh.normals) mesh.normals = [];
-        const faceNormals: Vector3[] = [];
-        for (const face of mesh.faces) {
+        const faces: Face[] = mesh.faces;
+        // 所有面已带法线索引时本函数不产生任何修改；直接返回，避免为大型模型白算全部面法线。
+        let needsAnyNormal = false;
+        for (let fi = 0; fi < faces.length; fi++) {
+            const face = faces[fi];
+            if (!(face.vertexIndices.length >= 3 && face.normalIndices && face.normalIndices.length > 0)) {
+                needsAnyNormal = true;
+                break;
+            }
+        }
+        if (!needsAnyNormal) return;
+
+        const faceCount = faces.length;
+        const faceNormals = new Float64Array(faceCount * 3);
+        const va = new Float64Array(3);
+        const vb = new Float64Array(3);
+        const vc = new Float64Array(3);
+        const tmp = new Float64Array(3);
+        for (let fi = 0; fi < faceCount; fi++) {
+            const face = faces[fi];
+            const base = fi * 3;
             if (face.vertexIndices.length < 3) {
-                faceNormals.push(new Vector3(0, 0, 0));
+                faceNormals[base] = 0;
+                faceNormals[base + 1] = 0;
+                faceNormals[base + 2] = 0;
                 continue;
             }
-            readVertex(mesh.vertices, face.vertexIndices[0], this.tempVec3_1);
-            readVertex(mesh.vertices, face.vertexIndices[1], this.tempVec3_2);
-            readVertex(mesh.vertices, face.vertexIndices[2], this.tempVec3_3);
-            Vector3.subtract(this.tempVec3_2, this.tempVec3_1, this.tempVec3_2);
-            Vector3.subtract(this.tempVec3_3, this.tempVec3_1, this.tempVec3_3);
-            const normal = new Vector3(0, 0, 0);
-            Vector3.cross(this.tempVec3_2, this.tempVec3_3, normal);
-            Vector3.normalizeSafe(normal, undefined, normal);
-            faceNormals.push(normal);
+            readVertexXYZ(mesh.vertices, face.vertexIndices[0], va);
+            readVertexXYZ(mesh.vertices, face.vertexIndices[1], vb);
+            readVertexXYZ(mesh.vertices, face.vertexIndices[2], vc);
+            const e1x = vb[0] - va[0], e1y = vb[1] - va[1], e1z = vb[2] - va[2];
+            const e2x = vc[0] - va[0], e2y = vc[1] - va[1], e2z = vc[2] - va[2];
+            normalizeXYZ(
+                e1y * e2z - e1z * e2y,
+                e1z * e2x - e1x * e2z,
+                e1x * e2y - e1y * e2x,
+                tmp
+            );
+            faceNormals[base] = tmp[0];
+            faceNormals[base + 1] = tmp[1];
+            faceNormals[base + 2] = tmp[2];
         }
 
-        const smoothNormals: { [key: string]: Vector3 } = {};
-        mesh.faces.forEach((face: Face, faceIndex: number) => {
+        const smoothSums = new Map<string, Float64Array>();
+        for (let faceIndex = 0; faceIndex < faceCount; faceIndex++) {
+            const face = faces[faceIndex];
             const sg = face.smoothingGroup || 0;
-            if (sg === 0) return;
-            const normal = faceNormals[faceIndex];
+            if (sg === 0) continue;
+            const base = faceIndex * 3;
+            const nx = faceNormals[base], ny = faceNormals[base + 1], nz = faceNormals[base + 2];
             for (const vIdx of face.vertexIndices) {
                 const key = `${vIdx}_${sg}`;
-                if (!smoothNormals[key]) smoothNormals[key] = new Vector3(0, 0, 0);
-                Vector3.add(smoothNormals[key], normal, smoothNormals[key]);
+                let sum = smoothSums.get(key);
+                if (!sum) {
+                    sum = new Float64Array(3);
+                    smoothSums.set(key, sum);
+                }
+                sum[0] += nx;
+                sum[1] += ny;
+                sum[2] += nz;
             }
-        });
-
-        for (const key in smoothNormals) {
-            Vector3.normalizeSafe(smoothNormals[key], undefined, smoothNormals[key]);
         }
 
-        mesh.faces.forEach((face: Face, faceIndex: number) => {
-            if (face.normalIndices && face.normalIndices.length > 0) return;
+        const makeNormal = (x: number, y: number, z: number): any => plainOutput ? { x, y, z } : new Vector3(x, y, z);
+        const smoothNormals = new Map<string, any>();
+        for (const [key, sum] of smoothSums) {
+            normalizeXYZ(sum[0], sum[1], sum[2], tmp);
+            smoothNormals.set(key, makeNormal(tmp[0], tmp[1], tmp[2]));
+        }
+
+        for (let faceIndex = 0; faceIndex < faceCount; faceIndex++) {
+            const face = faces[faceIndex];
+            if (face.normalIndices && face.normalIndices.length > 0) continue;
             const sg = face.smoothingGroup || 0;
             face.normalIndices = [];
+            const base = faceIndex * 3;
+            let flatNormal: any;
             for (const vIdx of face.vertexIndices) {
-                let normal: Vector3;
-                if (sg === 0) normal = faceNormals[faceIndex];
-                else normal = smoothNormals[`${vIdx}_${sg}`] || faceNormals[faceIndex];
+                let normal: any;
+                if (sg === 0) {
+                    normal = flatNormal ?? (flatNormal = makeNormal(faceNormals[base], faceNormals[base + 1], faceNormals[base + 2]));
+                } else {
+                    const smooth = smoothNormals.get(`${vIdx}_${sg}`);
+                    normal = smooth ?? (flatNormal ?? (flatNormal = makeNormal(faceNormals[base], faceNormals[base + 1], faceNormals[base + 2])));
+                }
                 mesh.normals.push(normal);
                 (face.normalIndices as number[]).push(mesh.normals.length - 1);
             }
-        });
+        }
     }
 
     /**
      * 计算网格的切线。
      * @param mesh 网格对象。
+     * @param plainOutput 是否以普通 `{x,y,z,w}` 对象写出（加载器内部用于直接转换 TypedArray；默认输出 Vector4）。
      */
-    public static calculateTangents(mesh: any): void {
-        const tan1Accum: { [key: string]: Vector3 } = {};
-        const tan2Accum: { [key: string]: Vector3 } = {};
+    public static calculateTangents(mesh: any, plainOutput = false): void {
+        const faces: Face[] = mesh.faces;
+        const tan1Accum = new Map<string, Float64Array>();
+        const tan2Accum = new Map<string, Float64Array>();
+        const precomputed = new Array<any>(faces.length * 3);
+        const va = new Float64Array(3);
+        const vb = new Float64Array(3);
+        const vc = new Float64Array(3);
+        const nrm = new Float64Array(3);
 
-        for (let f = 0; f < mesh.faces.length; f++) {
-            const face = mesh.faces[f];
+        for (let f = 0; f < faces.length; f++) {
+            const face = faces[f];
             if (face.vertexIndices.length < 3 || !face.textureIndices || face.textureIndices.length < 3 || !face.normalIndices || face.normalIndices.length < 3) {
                 continue;
             }
 
-            readVertex(mesh.vertices, face.vertexIndices[0], this.tempVec3_1);
-            readVertex(mesh.vertices, face.vertexIndices[1], this.tempVec3_2);
-            readVertex(mesh.vertices, face.vertexIndices[2], this.tempVec3_3);
+            readVertexXYZ(mesh.vertices, face.vertexIndices[0], va);
+            readVertexXYZ(mesh.vertices, face.vertexIndices[1], vb);
+            readVertexXYZ(mesh.vertices, face.vertexIndices[2], vc);
 
             const uv0 = mesh.textureCoordinates[face.textureIndices[0]];
             const uv1 = mesh.textureCoordinates[face.textureIndices[1]];
             const uv2 = mesh.textureCoordinates[face.textureIndices[2]];
             if (!uv0 || !uv1 || !uv2) continue;
 
-            Vector3.subtract(this.tempVec3_2, this.tempVec3_1, this.tempVec3_2);
-            Vector3.subtract(this.tempVec3_3, this.tempVec3_1, this.tempVec3_3);
+            const e1x = vb[0] - va[0], e1y = vb[1] - va[1], e1z = vb[2] - va[2];
+            const e2x = vc[0] - va[0], e2y = vc[1] - va[1], e2z = vc[2] - va[2];
 
             const x1 = uv1.x - uv0.x;
             const x2 = uv2.x - uv0.x;
@@ -442,69 +617,82 @@ export class MeshUtils {
             if (!Number.isFinite(denom) || Math.abs(denom) < 1e-20) continue;
             const r = 1.0 / denom;
 
-            const sdir = this.tempVec3_4;
-            sdir.x = (y2 * this.tempVec3_2.x - y1 * this.tempVec3_3.x) * r;
-            sdir.y = (y2 * this.tempVec3_2.y - y1 * this.tempVec3_3.y) * r;
-            sdir.z = (y2 * this.tempVec3_2.z - y1 * this.tempVec3_3.z) * r;
-
-            const tdir = new Vector3(
-                (x1 * this.tempVec3_3.x - x2 * this.tempVec3_2.x) * r,
-                (x1 * this.tempVec3_3.y - x2 * this.tempVec3_2.y) * r,
-                (x1 * this.tempVec3_3.z - x2 * this.tempVec3_2.z) * r
-            );
+            const sdirX = (y2 * e1x - y1 * e2x) * r;
+            const sdirY = (y2 * e1y - y1 * e2y) * r;
+            const sdirZ = (y2 * e1z - y1 * e2z) * r;
+            const tdirX = (x1 * e2x - x2 * e1x) * r;
+            const tdirY = (x1 * e2y - x2 * e1y) * r;
+            const tdirZ = (x1 * e2z - x2 * e1z) * r;
 
             const sg = face.smoothingGroup || 0;
             for (let i = 0; i < 3; i++) {
                 const vIdx = face.vertexIndices[i];
                 const tIdx = face.textureIndices[i];
                 const nIdx = face.normalIndices[i];
-                const key = sg === 0
-                    ? `${vIdx}_${tIdx}_${nIdx}_f${f}_${i}`
-                    : `${vIdx}_${tIdx}_${nIdx}_sg${sg}`;
-                if (!tan1Accum[key]) {
-                    tan1Accum[key] = new Vector3(0, 0, 0);
-                    tan2Accum[key] = new Vector3(0, 0, 0);
+                if (sg === 0) {
+                    // 非平滑组每个面角只被自身使用，无需分配键/Map 累积，直接算最终切线缓存到输出阶段。
+                    readNormalXYZ(mesh.normals, nIdx, nrm);
+                    precomputed[f * 3 + i] = buildTangentVector(
+                        nrm[0], nrm[1], nrm[2],
+                        // 等价于旧实现从 +0 累加 Vector3 的第一次 add：把 -0 归一为 +0。
+                        0 + sdirX, 0 + sdirY, 0 + sdirZ,
+                        0 + tdirX, 0 + tdirY, 0 + tdirZ,
+                        plainOutput
+                    );
+                    continue;
                 }
-                Vector3.add(tan1Accum[key], sdir, tan1Accum[key]);
-                Vector3.add(tan2Accum[key], tdir, tan2Accum[key]);
+                const key = `${vIdx}_${tIdx}_${nIdx}_sg${sg}`;
+                let tan1 = tan1Accum.get(key);
+                let tan2 = tan2Accum.get(key);
+                if (!tan1) {
+                    tan1 = new Float64Array(3);
+                    tan2 = new Float64Array(3);
+                    tan1Accum.set(key, tan1);
+                    tan2Accum.set(key, tan2);
+                }
+                tan1[0] += sdirX;
+                tan1[1] += sdirY;
+                tan1[2] += sdirZ;
+                tan2![0] += tdirX;
+                tan2![1] += tdirY;
+                tan2![2] += tdirZ;
             }
         }
 
         if (!mesh.tangents) mesh.tangents = [];
-        mesh.faces.forEach((face: Face, f: number) => {
-            if (face.vertexIndices.length < 3 || !face.textureIndices || face.textureIndices.length < 3 || !face.normalIndices || face.normalIndices.length < 3) return;
+        for (let f = 0; f < faces.length; f++) {
+            const face = faces[f];
+            if (face.vertexIndices.length < 3 || !face.textureIndices || face.textureIndices.length < 3 || !face.normalIndices || face.normalIndices.length < 3) continue;
             face.tangentIndices = [];
             const sg = face.smoothingGroup || 0;
             for (let i = 0; i < 3; i++) {
                 const vIdx = face.vertexIndices[i];
                 const tIdx = face.textureIndices[i];
                 const nIdx = face.normalIndices[i];
-                const key = sg === 0
-                    ? `${vIdx}_${tIdx}_${nIdx}_f${f}_${i}`
-                    : `${vIdx}_${tIdx}_${nIdx}_sg${sg}`;
-                const t = tan1Accum[key];
-                const t2 = tan2Accum[key];
-                const n = readNormal(mesh.normals, nIdx, this.tempNormal);
-                if (!t || !t2) {
-                    mesh.tangents.push(new Vector4(1, 0, 0, 1));
+                if (sg === 0) {
+                    const tangent = precomputed[f * 3 + i] ?? (plainOutput ? { x: 1, y: 0, z: 0, w: 1 } : new Vector4(1, 0, 0, 1));
+                    mesh.tangents.push(tangent);
                     (face.tangentIndices as number[]).push(mesh.tangents.length - 1);
                     continue;
                 }
-                const dotNT = Vector3.dot(n, t);
-                Vector3.multiply(n, dotNT, this.tempVec3_1);
-                Vector3.subtract(t, this.tempVec3_1, this.tempVec3_2);
-                Vector3.normalizeSafe(this.tempVec3_2, undefined, this.tempVec3_3);
-                const tangent = this.tempVec3_3;
-                if (Vector3.isZero(tangent, 1e-12)) {
-                    mesh.tangents.push(new Vector4(1, 0, 0, 1));
-                } else {
-                    Vector3.cross(n, t, this.tempVec3_4);
-                    const w = (Vector3.dot(this.tempVec3_4, t2) < 0.0) ? -1.0 : 1.0;
-                    mesh.tangents.push(new Vector4(tangent.x, tangent.y, tangent.z, w));
+                const key = `${vIdx}_${tIdx}_${nIdx}_sg${sg}`;
+                const t = tan1Accum.get(key);
+                const t2 = tan2Accum.get(key);
+                if (!t || !t2) {
+                    mesh.tangents.push(plainOutput ? { x: 1, y: 0, z: 0, w: 1 } : new Vector4(1, 0, 0, 1));
+                    (face.tangentIndices as number[]).push(mesh.tangents.length - 1);
+                    continue;
                 }
+                readNormalXYZ(mesh.normals, nIdx, nrm);
+                mesh.tangents.push(buildTangentVector(
+                    nrm[0], nrm[1], nrm[2],
+                    t[0], t[1], t[2],
+                    t2[0], t2[1], t2[2],
+                    plainOutput
+                ));
                 (face.tangentIndices as number[]).push(mesh.tangents.length - 1);
             }
-        });
+        }
     }
 }
 

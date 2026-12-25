@@ -302,29 +302,54 @@ interface EdgeInfo {
         ci: number }>;
 }
 
+interface EdgeCollection {
+    /**
+     * 按首次出现顺序排列的无向边；数组索引即本步内的稠密边 ID。
+     */
+    edges: EdgeInfo[];
+    /**
+     * 每个面每个角对应的无向边 ID（角 i 的边连接顶点 i 与 i+1）。
+     * 退化自边（a === b）沿用原收集逻辑跳过，ID 为 -1。
+     */
+    faceEdgeIds: number[][];
+}
+
 /**
  * 收集所有无向边及其相邻面与角信息。
  *
  * @param faces 面数据列表。
+ * @param vertexCount 顶点数量（用于将无向端点对打包为整数键；顶点数受上游上限约束，键保持安全整数）。
  */
-function collectEdges(faces: FaceData[]): Map<string, EdgeInfo> {
-    const edges = new Map<string, EdgeInfo>();
-    faces.forEach((face, fi) => {
+function collectEdges(faces: FaceData[], vertexCount: number): EdgeCollection {
+    const edges: EdgeInfo[] = [];
+    const edgeIdByKey = new Map<number, number>();
+    const faceEdgeIds: number[][] = new Array(faces.length);
+    for (let fi = 0; fi < faces.length; fi++) {
+        const face = faces[fi];
         const n = face.indices.length;
+        const ids = new Array<number>(n);
         for (let ci = 0; ci < n; ci++) {
             const a = face.indices[ci];
             const b = face.indices[(ci + 1) % n];
-            if (a === b) continue;
-            const key = edgeKey(a, b);
-            let edge = edges.get(key);
-            if (!edge) {
-                edge = { a: Math.min(a, b), b: Math.max(a, b), faces: [] };
-                edges.set(key, edge);
+            if (a === b) {
+                ids[ci] = -1;
+                continue;
             }
-            edge.faces.push({ fi, ci });
+            const lo = a < b ? a : b;
+            const hi = a < b ? b : a;
+            const key = lo * vertexCount + hi;
+            let id = edgeIdByKey.get(key);
+            if (id === undefined) {
+                id = edges.length;
+                edgeIdByKey.set(key, id);
+                edges.push({ a: lo, b: hi, faces: [] });
+            }
+            edges[id].faces.push({ fi, ci });
+            ids[ci] = id;
         }
-    });
-    return edges;
+        faceEdgeIds[fi] = ids;
+    }
+    return { edges, faceEdgeIds };
 }
 
 /**
@@ -445,30 +470,28 @@ function catmullClarkStep(
      * 传给下一步的折痕锐度状态。
      */
     nextState: SharpnessState } {
-    const edges = collectEdges(data.faces);
+    const { edges, faceEdgeIds } = collectEdges(data.faces, data.positions.length);
+    const edgeCount = edges.length;
     const facePoints: Vec3[] = data.faces.map(face => average3(face.indices.map(i => data.positions[i])));
     const faceCornerAverage: CornerAttrs[] = data.faces.map(face => cornerAttrsAverage(face.corners));
-    const edgePoints = new Map<string, Vec3>();
-    const edgeCornerAttrs = new Map<string, CornerAttrs[]>();
+    const edgePoints: Vec3[] = new Array(edgeCount);
+    const edgeCornerAttrs: CornerAttrs[][] = new Array(edgeCount);
     const crease = state.edge;
     const boundaryMode = options.interpolateBoundary ?? "edgeOnly";
-    const boundaryEdgeSharp = 
-        /**
-         * 返回边的有效锐度：边界边按 `interpolateBoundary` 规则处理，内部边读取折痕表。
-         *
-         * @param edge 要查询的边。
-         */
-        (edge: EdgeInfo): number => {
+    const edgeSharpness = new Float64Array(edgeCount);
+    for (let ei = 0; ei < edgeCount; ei++) {
+        const edge = edges[ei];
         if (edge.faces.length === 1) {
-            if (boundaryMode === "none") return 0;
-            return 10;
+            edgeSharpness[ei] = boundaryMode === "none" ? 0 : 10;
+        } else {
+            edgeSharpness[ei] = crease.get(edgeKey(edge.a, edge.b)) ?? 0;
         }
-        return crease.get(edgeKey(edge.a, edge.b)) ?? 0;
-    };
-    for (const [key, edge] of edges) {
+    }
+    for (let ei = 0; ei < edgeCount; ei++) {
+        const edge = edges[ei];
         const pa = data.positions[edge.a];
         const pb = data.positions[edge.b];
-        const sharpness = boundaryEdgeSharp(edge);
+        const sharpness = edgeSharpness[ei];
         const midpoint: Vec3 = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2];
         let smoothEdge: Vec3;
         if (edge.faces.length >= 2) {
@@ -483,18 +506,18 @@ function catmullClarkStep(
             smoothEdge = midpoint;
         }
         if (!(sharpness > 0)) {
-            edgePoints.set(key, smoothEdge);
+            edgePoints[ei] = smoothEdge;
         } else if (sharpness >= 1) {
-            edgePoints.set(key, midpoint);
+            edgePoints[ei] = midpoint;
         } else {
             // 半锐过渡：在光滑掩码与折痕中点掩码之间，
             // 使用与 OpenSubdiv 一致的精确边顶点掩码混合。
             const w = Math.min(1, sharpness);
-            edgePoints.set(key, [
+            edgePoints[ei] = [
                 smoothEdge[0] * (1 - w) + midpoint[0] * w,
                 smoothEdge[1] * (1 - w) + midpoint[1] * w,
                 smoothEdge[2] * (1 - w) + midpoint[2] * w
-            ]);
+            ];
         }
         // 该边的双线性拐角属性：对所有沿面方向接触
         // 该边端点的相邻面拐角取平均。
@@ -506,13 +529,14 @@ function catmullClarkStep(
             const c1 = face.corners[(hit.ci + 1) % n];
             attrs.push(cornerAttrsBlend(c0, c1, 0.5));
         }
-        edgeCornerAttrs.set(key, attrs);
+        edgeCornerAttrs[ei] = attrs;
     }
 
-    const incidentEdges: string[][] = data.positions.map(() => []);
-    for (const [key, edge] of edges) {
-        incidentEdges[edge.a].push(key);
-        incidentEdges[edge.b].push(key);
+    const incidentEdges: number[][] = data.positions.map(() => []);
+    for (let ei = 0; ei < edgeCount; ei++) {
+        const edge = edges[ei];
+        incidentEdges[edge.a].push(ei);
+        incidentEdges[edge.b].push(ei);
     }
     const incidentFaces: number[][] = data.positions.map(() => []);
     data.faces.forEach((face, fi) => {
@@ -525,11 +549,11 @@ function catmullClarkStep(
          *
          * @param mask 顶点掩码（原顶点/边/面权重）。
          * @param vi 要更新的顶点索引。
-         * @param eKeys 与该顶点关联的边键列表。
+         * @param eKeys 与该顶点关联的边 ID 列表。
          * @param neighborIndices 与 eKeys 对应的邻点索引。
          * @param fIndices 与该顶点相邻的面索引。
          */
-        (mask: VertexMask, vi: number, eKeys: string[], neighborIndices: number[], fIndices: number[]): Vec3 => {
+        (mask: VertexMask, vi: number, eKeys: number[], neighborIndices: number[], fIndices: number[]): Vec3 => {
         const P = data.positions[vi];
         let x = mask.vertex * P[0], y = mask.vertex * P[1], z = mask.vertex * P[2];
         if (mask.hasEdges) {
@@ -555,10 +579,10 @@ function catmullClarkStep(
          * 为光滑顶点构建 Catmull-Clark 掩码（`(n-2)/n` 与 `1/n²` 权重）。
          *
          * @param vi 顶点索引（权重只依赖邻边数）。
-         * @param eKeys 与该顶点关联的边键列表。
+         * @param eKeys 与该顶点关联的边 ID 列表。
          * @param fIndices 与该顶点相邻的面索引。
          */
-        (vi: number, eKeys: string[], fIndices: number[]): VertexMask => {
+        (vi: number, eKeys: number[], fIndices: number[]): VertexMask => {
         const n = eKeys.length;
         if (n === 0) return { vertex: 1, edges: [], faces: [], hasEdges: false, hasFaces: false };
         const vWeight = (n - 2) / n;
@@ -573,10 +597,10 @@ function catmullClarkStep(
          * 为位于折痕上的顶点构建掩码：两条锐边各占 1/8，原顶点占 3/4。
          *
          * @param vi 顶点索引。
-         * @param eKeys 与该顶点关联的边键列表。
+         * @param eKeys 与该顶点关联的边 ID 列表。
          * @param sharpIndices 锐边在 `eKeys` 中的索引列表。
          */
-        (vi: number, eKeys: string[], sharpIndices: number[]): VertexMask => {
+        (vi: number, eKeys: number[], sharpIndices: number[]): VertexMask => {
         const edges = new Array(eKeys.length).fill(0);
         for (const idx of sharpIndices.slice(0, 2)) edges[idx] = 0.125;
         return { vertex: 0.75, edges, faces: [], hasEdges: true, hasFaces: false };
@@ -627,21 +651,21 @@ function catmullClarkStep(
         const P = data.positions[vi];
         const eKeys = incidentEdges[vi];
         if (eKeys.length === 0) return [...P] as Vec3;
-        const neighborIndices = eKeys.map(key => {
-            const edge = edges.get(key)!;
+        const neighborIndices = eKeys.map(eid => {
+            const edge = edges[eid];
             return edge.a === vi ? edge.b : edge.a;
         });
         const fIndices = incidentFaces[vi];
         let vertexSharp = state.vertex.get(vi) ?? 0;
         if (boundaryMode === "edgeAndCorner") {
-            const hasBoundaryEdge = eKeys.some(key => edges.get(key)!.faces.length === 1);
+            const hasBoundaryEdge = eKeys.some(eid => edges[eid].faces.length === 1);
             if (hasBoundaryEdge) vertexSharp = 10;
         }
-        const parentEdgeSharp = eKeys.map(key => boundaryEdgeSharp(edges.get(key)!));
+        const parentEdgeSharp = eKeys.map(eid => edgeSharpness[eid]);
         const pRule = determineVertexRule(vertexSharp, parentEdgeSharp);
         const childVertexSharp = decrementSharpness(vertexSharp);
         const childEdgeSharp = parentEdgeSharp.map((s, idx) => {
-            const edge = edges.get(eKeys[idx])!;
+            const edge = edges[eKeys[idx]];
             if (edge.faces.length === 1) return boundaryMode === "none" ? 0 : 10;
             return decrementSharpness(s);
         });
@@ -687,10 +711,10 @@ function catmullClarkStep(
 
     // 新顶点顺序：原顶点、边点、面点。
     const positions: Vec3[] = [...newVertexPositions];
-    const edgeIndex = new Map<string, number>();
-    for (const key of edges.keys()) {
-        edgeIndex.set(key, positions.length);
-        positions.push(edgePoints.get(key)!);
+    const edgeIndex = new Uint32Array(edgeCount);
+    for (let ei = 0; ei < edgeCount; ei++) {
+        edgeIndex[ei] = positions.length;
+        positions.push(edgePoints[ei]);
     }
     const faceIndex: number[] = facePoints.map(fp => {
         const idx = positions.length;
@@ -704,17 +728,18 @@ function catmullClarkStep(
         let s = state.vertex.get(vi) ?? 0;
         if (boundaryMode === "edgeAndCorner") {
             const eKeys = incidentEdges[vi];
-            if (eKeys.some(key => edges.get(key)!.faces.length === 1)) s = 10;
+            if (eKeys.some(eid => edges[eid].faces.length === 1)) s = 10;
         }
         const ns = decrementSharpness(s);
         if (ns > 0) nextVertexSharp.set(vi, ns);
     }
-    for (const [key, edge] of edges) {
-        const s = boundaryEdgeSharp(edge);
+    for (let ei = 0; ei < edgeCount; ei++) {
+        const edge = edges[ei];
+        const s = edgeSharpness[ei];
         const ns = decrementSharpness(s);
         if (edge.faces.length === 1) continue; // 边界边保持边界状态
         if (ns <= 0) continue;
-        const eIdx = edgeIndex.get(key)!;
+        const eIdx = edgeIndex[ei];
         nextEdgeSharp.set(edgeKey(edge.a, eIdx), ns);
         nextEdgeSharp.set(edgeKey(eIdx, edge.b), ns);
     }
@@ -726,18 +751,18 @@ function catmullClarkStep(
             const vi = face.indices[ci];
             const next = face.indices[(ci + 1) % n];
             const prev = face.indices[(ci - 1 + n) % n];
-            const eNextKey = edgeKey(vi, next);
-            const ePrevKey = edgeKey(prev, vi);
-            const eNext = edgeIndex.get(eNextKey)!;
-            const ePrev = edgeIndex.get(ePrevKey)!;
+            const eNextId = faceEdgeIds[fi][ci];
+            const ePrevId = faceEdgeIds[fi][(ci - 1 + n) % n];
+            const eNext = edgeIndex[eNextId];
+            const ePrev = edgeIndex[ePrevId];
             const fIdx = faceIndex[fi];
             const cornerNext = cornerAttrsBlend(face.corners[ci], face.corners[(ci + 1) % n], 0.5);
             const cornerPrev = cornerAttrsBlend(face.corners[ci], face.corners[(ci - 1 + n) % n], 0.5);
             const faceAvg = faceCornerAverage[fi];
             // 对两个相邻面的边拐角权重取平均，使面共享
             // 相同值时 UV/颜色属性在公共边上保持无缝。
-            const edgeAttrsNext = edgeCornerAttrs.get(eNextKey);
-            const edgeAttrsPrev = edgeCornerAttrs.get(ePrevKey);
+            const edgeAttrsNext = edgeCornerAttrs[eNextId];
+            const edgeAttrsPrev = edgeCornerAttrs[ePrevId];
             const nextAvg = edgeAttrsNext && edgeAttrsNext.length > 1
                 ? cornerAttrsAverage(edgeAttrsNext) : cornerNext;
             const prevAvg = edgeAttrsPrev && edgeAttrsPrev.length > 1
@@ -764,10 +789,12 @@ function catmullClarkStep(
  * @param levelIndex 当前细分级别索引（当前实现未使用）。
  */
 function loopStep(data: MeshData, options: SubdivisionOptions, levelIndex: number): MeshData {
-    const edges = collectEdges(data.faces);
+    const { edges, faceEdgeIds } = collectEdges(data.faces, data.positions.length);
+    const edgeCount = edges.length;
     const facePoints = data.faces.map(face => average3(face.indices.map(i => data.positions[i])));
-    const edgePoints = new Map<string, Vec3>();
-    for (const [key, edge] of edges) {
+    const edgePoints: Vec3[] = new Array(edgeCount);
+    for (let ei = 0; ei < edgeCount; ei++) {
+        const edge = edges[ei];
         const pa = data.positions[edge.a];
         const pb = data.positions[edge.b];
         if (edge.faces.length === 2) {
@@ -793,26 +820,27 @@ function loopStep(data: MeshData, options: SubdivisionOptions, levelIndex: numbe
             };
             const c = opposite(edge.faces[0]);
             const d = opposite(edge.faces[1]);
-            edgePoints.set(key, [
+            edgePoints[ei] = [
                 (pa[0] + pb[0]) * 0.375 + (c[0] + d[0]) * 0.125,
                 (pa[1] + pb[1]) * 0.375 + (c[1] + d[1]) * 0.125,
                 (pa[2] + pb[2]) * 0.375 + (c[2] + d[2]) * 0.125
-            ]);
+            ];
         } else {
-            edgePoints.set(key, [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2]);
+            edgePoints[ei] = [(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2];
         }
     }
-    const incidentEdges: string[][] = data.positions.map(() => []);
-    for (const [key, edge] of edges) {
-        incidentEdges[edge.a].push(key);
-        incidentEdges[edge.b].push(key);
+    const incidentEdges: number[][] = data.positions.map(() => []);
+    for (let ei = 0; ei < edgeCount; ei++) {
+        const edge = edges[ei];
+        incidentEdges[edge.a].push(ei);
+        incidentEdges[edge.b].push(ei);
     }
     const newVertexPositions: Vec3[] = data.positions.map((P, vi) => {
         const eKeys = incidentEdges[vi];
         const neighbors: number[] = [];
         const boundary: number[] = [];
-        for (const key of eKeys) {
-            const edge = edges.get(key)!;
+        for (const eid of eKeys) {
+            const edge = edges[eid];
             const other = edge.a === vi ? edge.b : edge.a;
             neighbors.push(other);
             if (edge.faces.length === 1) boundary.push(other);
@@ -845,18 +873,19 @@ function loopStep(data: MeshData, options: SubdivisionOptions, levelIndex: numbe
         ];
     });
     const positions: Vec3[] = [...newVertexPositions];
-    const edgeIndex = new Map<string, number>();
-    for (const key of edges.keys()) {
-        edgeIndex.set(key, positions.length);
-        positions.push(edgePoints.get(key)!);
+    const edgeIndex = new Uint32Array(edgeCount);
+    for (let ei = 0; ei < edgeCount; ei++) {
+        edgeIndex[ei] = positions.length;
+        positions.push(edgePoints[ei]);
     }
     const faces: FaceData[] = [];
-    data.faces.forEach(face => {
+    data.faces.forEach((face, fi) => {
         const [a, b, c] = face.indices;
         const [ca, cb, cc] = face.corners;
-        const ab = edgeIndex.get(edgeKey(a, b))!;
-        const bc = edgeIndex.get(edgeKey(b, c))!;
-        const caIdx = edgeIndex.get(edgeKey(c, a))!;
+        const ids = faceEdgeIds[fi];
+        const ab = edgeIndex[ids[0]];
+        const bc = edgeIndex[ids[1]];
+        const caIdx = edgeIndex[ids[2]];
         const eAB = cornerAttrsAverage([ca, cb]);
         const eBC = cornerAttrsAverage([cb, cc]);
         const eCA = cornerAttrsAverage([cc, ca]);
@@ -879,15 +908,17 @@ function loopStep(data: MeshData, options: SubdivisionOptions, levelIndex: numbe
  * @param levelIndex 当前细分级别索引（当前实现未使用）。
  */
 function bilinearStep(data: MeshData, levelIndex: number): MeshData {
-    const edges = collectEdges(data.faces);
+    const { edges, faceEdgeIds } = collectEdges(data.faces, data.positions.length);
+    const edgeCount = edges.length;
     const facePoints: Vec3[] = data.faces.map(face => average3(face.indices.map(i => data.positions[i])));
     const faceCornerAverage: CornerAttrs[] = data.faces.map(face => cornerAttrsAverage(face.corners));
     const positions: Vec3[] = data.positions.map(p => [...p] as Vec3);
-    const edgeIndex = new Map<string, number>();
-    for (const [key, edge] of edges) {
+    const edgeIndex = new Uint32Array(edgeCount);
+    for (let ei = 0; ei < edgeCount; ei++) {
+        const edge = edges[ei];
         const pa = data.positions[edge.a];
         const pb = data.positions[edge.b];
-        edgeIndex.set(key, positions.length);
+        edgeIndex[ei] = positions.length;
         positions.push([(pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2, (pa[2] + pb[2]) / 2]);
     }
     const faceIndex = facePoints.map(fp => {
@@ -902,8 +933,8 @@ function bilinearStep(data: MeshData, levelIndex: number): MeshData {
             const vi = face.indices[ci];
             const next = face.indices[(ci + 1) % n];
             const prev = face.indices[(ci - 1 + n) % n];
-            const eNext = edgeIndex.get(edgeKey(vi, next))!;
-            const ePrev = edgeIndex.get(edgeKey(prev, vi))!;
+            const eNext = edgeIndex[faceEdgeIds[fi][ci]];
+            const ePrev = edgeIndex[faceEdgeIds[fi][(ci - 1 + n) % n]];
             const fIdx = faceIndex[fi];
             const nextAttr = cornerAttrsBlend(face.corners[ci], face.corners[(ci + 1) % n], 0.5);
             const prevAttr = cornerAttrsBlend(face.corners[ci], face.corners[(ci - 1 + n) % n], 0.5);
@@ -1040,9 +1071,9 @@ export function subdivideMesh(
     const maxFaces = options.maxFaces ?? 1_000_000;
     const maxVertices = options.maxVertices ?? 1_000_000;
     let data = cloneMeshData(mesh);
-    const edgeCheck = collectEdges(data.faces);
+    const edgeCheck = collectEdges(data.faces, data.positions.length);
     let nonManifold = false;
-    for (const edge of edgeCheck.values()) {
+    for (const edge of edgeCheck.edges) {
         if (edge.faces.length > 2) { nonManifold = true; break; }
     }
     if (nonManifold && options.limitations) {

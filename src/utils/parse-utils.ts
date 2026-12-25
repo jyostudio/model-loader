@@ -4,6 +4,8 @@
  * @returns 去掉注释后的行。
  */
 export function stripLineComment(line: string): string {
+    // 没有注释标记时无需逐字符跟踪引号/转义；trimEnd 与慢路径最终返回值一致。
+    if (!line.includes("#")) return line.trimEnd();
     let quote = "";
     let escaped = false;
     for (let i = 0; i < line.length; i++) {
@@ -35,6 +37,11 @@ export function stripLineComment(line: string): string {
  * @returns token 数组。
  */
 export function tokenizeLine(line: string): string[] {
+    // 无引号与转义时按空白切分与逐字符状态机结果完全相同；这是 OBJ/MTL 文本的绝大多数行。
+    if (!line.includes("\"") && !line.includes("'") && !line.includes("\\")) {
+        const trimmed = line.trim();
+        return trimmed.length === 0 ? [] : trimmed.split(/\s+/);
+    }
     const tokens: string[] = [];
     let current = "";
     let quote = "";

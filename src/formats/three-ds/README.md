@@ -64,7 +64,7 @@ Keyframer 解析/求值位于 `keyframer.ts`，主 chunk 解析、材质/相机/
 
 - 输出 `Model.animationClips.KF`（`name: "KF"`，`keyframes: []`）：
   - `nodeTracks`：按节点 `nodeIndex` 的 TRS 通道集合（`restTranslation/restRotation/restScale` + `translation/rotation/scale` 的 `AnimationChannelData`），可用 `AnimationSampler.sampleNode(nodeIndex, time, loop)` / `sampleAllNodes()` 求值。
-  - `nodeKeyframes`：各节点所有 TRS 通道关键时间并集上的本地矩阵 `Float32Array(16)`（行向量 `S*R*T`）；保留供旧式逐关键帧消费。
+  - `nodeKeyframes`：各节点所有 TRS 通道关键时间并集上的本地矩阵 `Float32Array(16)`（行向量 `S*R*T`）；保留供旧式逐关键帧消费，首次读取时才惰性生成（`upAxis`/单位坐标转换同样延迟到生成时应用）；属性轨道与 morph 轨道的 `keyframes` 同样惰性，`metadata.keyframer.animation.nodeKeyframeCount` 也是惰性计数。
   - `propertyTracks`：隐藏（`hidden`）、相机/灯光 `fov/roll/color/hotspot/falloff` 以及所有 morph 权重通道 `morphWeight:<target>`；每条都带 `channelData`（1/3 分量 CUBICSPLINE 或重采样 LINEAR）与 `.analytic`，`unit` 标注 `degrees`/`rgb01`。不参与 `AnimationSampler` 的 TRS 采样，但可用 `sampleThreeDSChannel` 精确求值。
   - `morphWeightTracks`：与 `Mesh.morphTargets` 对应的权重通道（`channelId: "<nodeId>:morph:<target>"`、`channel`、`keyframes`、`channelData`、`nodeIndex/nodeId/nodeName/targetName/staticWeight/resolved/meshIndex/targetIndex`）。未解析目标从该列表过滤，但保留在 `propertyTracks`/metadata。
 - 帧号→秒：`time = frame / fps`（默认 `fps = 30`，可用 `options.fps` 覆盖）；`duration = max(KFSEG.end, 最大关键帧) / fps`（无 KFSEG 时用 max(KFHDR.frames, 最大关键帧)；都没有则最大关键帧），确保最后一帧落在 clip 时长内。`sampleNode(time, false)` 钳制首尾，`loop=true` 按 `duration` 回绕。
@@ -98,6 +98,6 @@ Keyframer 解析/求值位于 `keyframer.ts`，主 chunk 解析、材质/相机/
 - 3DS 的 UV 是逐顶点存储（`0x4140`）；数量与顶点数不一致时按既有约定丢弃并记录 `uvMismatches`，不推断/补齐角 UV。
 - 3DS 没有帧率、单位、轴标签：默认按 30 fps、源单位、Z-up 解释；通过 `fps/unitScale/upAxis/axisConversion` 可配置换算并在 metadata 记录。
 - SXP 参数块是各插件私有数据，格式规范未定义字段含义：加载器保留原始 bytes、ASCII/float/dword 预览并挂到对应材质槽位，程序化位图的求值/合成属于消费端渲染职责。
-- 核心 `AnimationChannelData` 仅支持 `LINEAR/STEP/CUBICSPLINE`：ease/squad/独立 repeat 周期以加密 LINEAR 采样供 `AnimationSampler` 使用，精确闭式曲线保留在 `.analytic` 并通过 `sampleThreeDSChannel` 提供；`nodeKeyframes` 保留烘焙矩阵供旧消费方使用。
+- 核心 `AnimationChannelData` 仅支持 `LINEAR/STEP/CUBICSPLINE`：ease/squad/独立 repeat 周期以加密 LINEAR 采样供 `AnimationSampler` 使用，精确闭式曲线保留在 `.analytic` 并通过 `sampleThreeDSChannel` 提供；`nodeKeyframes` 与属性/morph 关键帧按需惰性烘焙供旧消费方使用。
 - 渲染器职责：灯光的衰减/阴影贴图/投影图片/排除对象、相机投影矩阵与视角、`MORPH_SMOOTH` 平滑角度（作为 `metadata`/`morphSmooth` 保留）以及 `MASTER_SCALE`/视口/环境色等场景设置的画面效果不在加载器内求值；环境色/`MASTER_SCALE` 仅记录 metadata，不隐式缩放顶点。
 - 3DS 的 16-bit 顶点/面计数上限以及单对象只承载一种 0x4100/0x4600/0x4700 载荷的格式约定属于文件格式本身限制。

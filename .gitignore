@@ -26,6 +26,7 @@ test/.DS_Store
 !test/perf-regression.mjs
 !test/model-loader-regression.mjs
 !test/animation-regression.mjs
+!test/optimizations-regression.mjs
 !test/fbx-skin-regression.mjs
 !test/3ds-keyframer-regression.mjs
 !test/3mf-extension-regression.mjs

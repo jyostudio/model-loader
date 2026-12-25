@@ -224,34 +224,72 @@ class UsdaTokenizer {
      */
     private readNumber(line: number, start: number): Token {
         const src = this.src;
+        const len = src.length;
         let p = this.pos;
-        if (src[p] === "-") p++;
+        const first = src.charCodeAt(p);
+        const negative = first === 45;
+        if (negative) p++;
+        let fastInteger = true;
+        let magnitude = 0;
+        let overflow = false;
         if (src.startsWith("inf", p)) {
             p += 3;
+            fastInteger = false;
         } else if (src.startsWith("nan", p)) {
             p += 3;
+            fastInteger = false;
         } else {
             const intStart = p;
-            while (this.isDigit(src[p])) p++;
-            if (p === intStart && src[p] !== ".") this.fail("非法数字字面量", line, start);
-            if (src[p] === ".") {
+            while (p < len) {
+                const code = src.charCodeAt(p);
+                if (code < 48 || code > 57) break;
+                if (!overflow) {
+                    const digit = code - 48;
+                    if (magnitude > (Number.MAX_SAFE_INTEGER - digit) / 10) overflow = true;
+                    else magnitude = magnitude * 10 + digit;
+                }
                 p++;
-                while (this.isDigit(src[p])) p++;
             }
-            if (src[p] === "e" || src[p] === "E") {
+            if (p === intStart && src.charCodeAt(p) !== 46) this.fail("非法数字字面量", line, start);
+            if (src.charCodeAt(p) === 46) {
+                fastInteger = false;
                 p++;
-                if (src[p] === "+" || src[p] === "-") p++;
+                while (p < len) {
+                    const code = src.charCodeAt(p);
+                    if (code < 48 || code > 57) break;
+                    p++;
+                }
+            }
+            const expCode = src.charCodeAt(p);
+            if (expCode === 101 || expCode === 69) {
+                fastInteger = false;
+                p++;
+                const signCode = src.charCodeAt(p);
+                if (signCode === 43 || signCode === 45) p++;
                 const expStart = p;
-                while (this.isDigit(src[p])) p++;
+                while (p < len) {
+                    const code = src.charCodeAt(p);
+                    if (code < 48 || code > 57) break;
+                    p++;
+                }
                 if (p === expStart) this.fail("数字指数缺少位数", line, start);
             }
         }
-        if (p < src.length && /[A-Za-z_.]/.test(src[p])) {
-            this.fail(`非法数字字面量 "${src.slice(start, p + 1)}"`, line, start);
+        if (p < len) {
+            const suffix = src.charCodeAt(p);
+            if ((suffix >= 65 && suffix <= 90) || (suffix >= 97 && suffix <= 122) || suffix === 95 || suffix === 46) {
+                this.fail(`非法数字字面量 "${src.slice(start, p + 1)}"`, line, start);
+            }
         }
         const raw = src.slice(start, p);
         let value: number;
-        if (raw === "inf") value = Infinity;
+        if (fastInteger) {
+            if (overflow) {
+                value = Number(raw);
+            } else {
+                value = negative ? -magnitude : magnitude;
+            }
+        } else if (raw === "inf") value = Infinity;
         else if (raw === "-inf") value = -Infinity;
         else if (raw === "nan" || raw === "-nan") value = NaN;
         else {

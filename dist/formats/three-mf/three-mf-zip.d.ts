@@ -83,7 +83,19 @@ export declare class ThreeMFZipReader {
      * 读取整个条目为 Uint8Array（必要时尝试密码候选解密并解压）。
      * @param name 要读取的条目路径（允许大小写差异）。
      */
+    private readEntry;
+    /**
+     * 读取整个条目（返回独立副本，调用方可安全修改）。
+     * @param name 要读取的条目路径（允许大小写差异）。
+     * @returns 条目解压后的独立字节副本。
+     */
     read(name: string): Uint8Array;
+    /**
+     * 仅供加载器内部读取条目：直接返回缓存/解压结果，不额外复制（调用方必须只读）。
+     * @param name 要读取的条目路径（允许大小写差异）。
+     * @returns 只读约定的条目字节视图/数组。
+     */
+    readView(name: string): Uint8Array;
     /**
      * 读取条目并解码为文本。
      * @param name 条目路径。

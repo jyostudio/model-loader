@@ -47,6 +47,11 @@
     并在构建时写入 `builder.baseUrl` / `model.metadata.baseUrl`。
   - 预取全部外部 `buffer.uri` 与 `image.uri`（非 data URI），同样使用 `requireResource()`；
     失败时错误包含 URI 与引用上下文（`buffer[i]` / `image[i]`）。
+  - **原生图像异步解码**：当全局 `createImageBitmap`、`OffscreenCanvas`（含 2D 上下文）与 `Blob`
+    均可用且 `decodeImages !== false` 时，`load()` 在构建后对 PNG/JPEG/WebP/GIF/BMP 走
+    `createImageBitmap → OffscreenCanvas → getImageData` 快路径，并最多并行 4 张；像素直接复用
+    `ImageData.data` 的缓冲区（零拷贝 `Uint8Array` 视图）。文件头先于原生解码校验单张/累计像素预算。
+    KTX2/SVG、单张原生解码失败以及 Node/缺少能力的 Worker 回退同步 JS 解码；`parse()` 始终同步 JS 解码。
   - **AbortError 保留**：主文件读取或外部资源预取阶段若 `options.signal` 已中止，直接抛出
     `signal.reason`（无 reason 时抛带 `name = "AbortError"` 的错误）；底层 fetch / 资源加载器
     抛出的 `AbortError` 原样透传，不再包装成普通 `Error`。可通过错误的 `name`/`reason` 区分取消与资源缺失。
@@ -100,7 +105,13 @@
   （MAT2 1 字节组件 8 字节/元素、MAT3 1 字节 12 字节、MAT3 2 字节 24 字节等）。
 - sparse accessor：base 可缺省（零初始化），indices 支持 5121/5123/5125，
   values 按 base 元素布局（含矩阵列填充）；越界索引/范围抛错。
-- 未归一化 FLOAT 紧打包且对齐时返回零拷贝 `Float32Array` 视图；其余以 O(n) 线性循环解码并缓存。
+- 未归一化的 4 字节组件（FLOAT/UNSIGNED_INT/INT）紧打包且 4 字节对齐时返回零拷贝
+  `Float32Array`/`Uint32Array`/`Int32Array` 视图；动画 `times`/`values`、非归一化
+  `WEIGHTS_*` 与 32 位 `JOINTS_*` 校验后直接复用这些只读视图。
+- 非矩阵 accessor 的 base 数据按组件类型建立 TypedArray 视图，以专用循环解码紧打包或按
+  `byteStride` 交错的数据（含 8/16/32 位整数、归一化转换及常见 VEC2/VEC3/VEC4 展开），
+  结果按 accessor 缓存为 O(n) 解码；矩阵列填充、未对齐视图、非小端宿主仍走 DataView 通用路径。
+- 输出网格的三角面索引写入同一连续 `Uint32Array`，各面通过 `subarray` 持有互不重叠的 3 元素视图。
 - 全部 bufferView/accessor 预校验（`validateAll()`）；单个 accessor 组件总数上限 64M，
   count 上限 64M，拒绝负 count、非整数、巨大 count 的不合理分配。
 - 无 `bufferView` 的零初始化 accessor 受 `options.maxZeroBackedAccessorComponents` 限制
@@ -135,7 +146,10 @@
     `vertexIndices`/`textureIndices`/`normalIndices`/`tangentIndices`（以及存在颜色时的
     `colorIndices`）在对应属性存在时共享同一引用；缺失属性共享全局空 `EMPTY_INDEX_ARRAY`。
     `readFloatAttribute`/`readIndicesAttribute` 直接复用 accessor reader 已解码的
-    `Float32Array`/`Uint32Array`，避免二次复制；`cloneMesh` 保留面内共享与空数组引用。
+    `Float32Array`/`Uint32Array`，避免二次复制。单图元网格的颜色/颜色 alpha/蒙皮影响数组
+    直接接管该图元新建的数组；法线与切线、UV 仅在 reader 输出为本轮新分配数组（非零拷贝视图）
+    时接管，否则复制一份，输出永不与输入缓冲或其它网格共享可变数组。`cloneMesh` 保留面内共享
+    与空数组引用，并深拷贝各属性数组。
   - 多 UV 集：存在多于 1 个 `TEXCOORD_n` 时提供 `mesh.uvSets`（按通道号排序，`name` 为 `TEXCOORD_n`），
     第 0 项与 `mesh.textureCoordinates` 指向同一个 Float32Array（cloneMesh 后也会恢复别名）；
     各 UV 集按顶点对齐，缺失图元槽位为 0；`mesh.uvSetChannels` 保存通道号列表；
@@ -264,6 +278,8 @@
     原始字节（`embeddedContent`/`externalContent`）、`file`、`mimeType` 等始终保留；声明 MIME 与
     magic 不一致时以实际内容为准（`decodedImage.mimeType` 为归一化源 MIME）。
     `decodeImages:false` 跳过像素解码，但仍尽力解析 KTX2 容器元数据到 `TextureMap.ktx2`。
+    `load()` 的原生异步路径会保留 PNG 位深/颜色类型/隔行、GIF 帧数、WebP 无损标记等文件头元数据，
+    生成的 `DecodedImage` 字段与同步解码器一致；原生路径失败时自动用同步解码器重试并沿用其错误记录策略。
   - `TextureMap.ktx2`：KTX2 元数据 `{ vkFormat, typeSize, width, height, depth, layerCount, faceCount,
     levelCount, supercompressionScheme, levels, colorModel?, colorPrimaries?, transferFunction?,
     dfdFlags?, etc1s, uastc, basis, keyValues? }`；Basis 转码成功时为转码后实际参数
@@ -441,8 +457,10 @@
 - 关节节点输出 `clip.keyframes: { boneIndex, time, transform }`（boneIndex 为全局骨骼索引）；
   非关节节点输出 `clip.nodeKeyframes: { nodeIndex, nodeId, time, transform }`；
   `transform` 为 Float32Array(16) 行向量局部矩阵（S*R*T，未动画分量用节点 rest TRS/分解值，
-  支持 matrix 节点的 TRS 分解回退）。这些烘焙字段（以及 weights 的 `keyframes`）继续保留，
-  向后兼容线性采样；`boneTracks`/`nodeTracks` 优先用于精确求值。
+  支持 matrix 节点的 TRS 分解回退）。这些烘焙字段（以及 weights、属性轨道的 `keyframes`）
+  继续作为可枚举属性保留以向后兼容线性采样，但改为**首次读取时惰性生成**（解析期只登记来源，
+  不合并时间线、不逐帧采样）；`AnimationSampler` 仅使用 `boneTracks`/`nodeTracks`/`channelData`
+  时不会触发旧式关键帧烘焙。
 - 精确求值 API（`AnimationSampler`）：
   - `sample(time, loop)` 对存在 `boneTracks` 的骨骼按原始通道精确插值；`sampleNode(nodeIndex,
     time, loop)` 采样非骨骼/节点轨道（不存在返回 undefined）；`sampleAllNodes(time, loop)`
